@@ -9,6 +9,7 @@ from typing import Any, Callable, TextIO
 
 from . import __version__
 from .crash_reports import list_crashes, pull_crash
+from .location import simulate_location
 from .screenshot import list_usbmux_devices, take_screenshot
 from .syslog import SyslogManager
 from .tunnel import DEFAULT_TUNNELD_URL, get_capabilities, get_pymobiledevice3_version, probe_tunneld
@@ -45,6 +46,7 @@ class SidecarServer:
             "webinspector_list": self._handle_webinspector_list,
             "webinspector_eval": self._handle_webinspector_eval,
             "webinspector_dom": self._handle_webinspector_dom,
+            "simulate_location": self._handle_simulate_location,
         }
 
     def _write_json(self, payload: dict[str, Any]) -> None:
@@ -167,6 +169,22 @@ class SidecarServer:
             page_id=int(page_id),
             selector=str(selector),
             limit=limit,
+            tunneld_url=self._tunneld_url,
+        )
+
+    def _handle_simulate_location(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._require_pmd3()
+        udid = params.get("udid")
+        if not udid or not isinstance(udid, str):
+            raise ValueError("Missing required parameter: udid")
+        clear = bool(params.get("clear", False))
+        lat = params.get("latitude")
+        lon = params.get("longitude")
+        return simulate_location(
+            udid=udid,
+            latitude=float(lat) if lat is not None else None,
+            longitude=float(lon) if lon is not None else None,
+            clear=clear,
             tunneld_url=self._tunneld_url,
         )
 

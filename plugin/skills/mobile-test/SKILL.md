@@ -30,3 +30,6 @@ Maximize testing speed and reliability while minimizing token burn and flakiness
    - Once an exploratory flow passes cleanly, re-run or save it with `saveAs: ".mobile-pilot/flows/<feature>.yaml"` so future changes can regress-test in seconds.
 5. **Bootstrap iOS UI automation if needed**:
    - If `ui_snapshot` or `flow_run` reports WDA is not active on iOS, call `device_connect(action: "ios_wda_bootstrap")` to auto-clone, prebuild, and start WDA once.
+6. **Test edge environments & fault states (P1)**:
+   - Use `device_env` to test dark/light appearance, large accessibility font scales, GPS locations, deterministic status bars (`9:41` / `100%`), simulated APNs push banners, FaceID/TouchID match/nonmatch, and background→foreground lifecycle recovery.
+   - Use `net_mock` (`start`, `add_rule` with `status: 500`, `delayMs`, `abort: true`, or `times: 1` for retry testing) and `net_assert` to verify API payloads, analytics calls, and error-state UI deterministically.

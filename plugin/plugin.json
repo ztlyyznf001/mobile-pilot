@@ -1,7 +1,7 @@
 {
   "name": "mobile-pilot",
   "displayName": "Mobile Pilot",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "All-in-one iOS and Android real-device debugging & development plugin: builds, live log ring-buffers, Set-of-Mark UI automation, crash symbolication, WebView CDP/WebInspector, sandbox/SQLite inspection, and an interactive side-pane workbench.",
   "logo": "assets/logo.svg",
   "author": "Tianli Zhao",

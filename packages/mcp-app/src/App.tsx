@@ -28,6 +28,7 @@ export const App: React.FC = () => {
   const [frame, setFrame] = useState<ScreenFrameData | null>(null);
   const [frameLoading, setFrameLoading] = useState(false);
   const [showConfig, setShowConfig] = useState(false);
+  const [darkAppearance, setDarkAppearance] = useState(false);
   const [deeplinkUrl, setDeeplinkUrl] = useState("");
   const [toast, setToast] = useState<string>("");
 
@@ -143,6 +144,17 @@ export const App: React.FC = () => {
     notify(res.message ?? "Restarted app");
   };
 
+  const handleToggleAppearance = async () => {
+    if (!activeDevice) return;
+    const nextDark = !darkAppearance;
+    const res = await bridge.callServerTool<{ success?: boolean; message?: string }>("app_action", {
+      kind: nextDark ? "appearance_dark" : "appearance_light",
+      deviceId: activeDevice.id,
+    });
+    if (res.success) setDarkAppearance(nextDark);
+    notify(res.message ?? `Switched to ${nextDark ? "dark" : "light"} mode`);
+  };
+
   return (
     <div className="mp-shell">
       <div className="mp-header">
@@ -206,6 +218,14 @@ export const App: React.FC = () => {
           </button>
           <button className="mp-btn" disabled={!activeDevice} onClick={() => void handleRestartApp()}>
             Restart App
+          </button>
+          <button
+            className="mp-btn"
+            disabled={!activeDevice}
+            title="Toggle Device Dark / Light Appearance"
+            onClick={() => void handleToggleAppearance()}
+          >
+            {darkAppearance ? "☀ Light" : "☾ Dark"}
           </button>
         </div>
 

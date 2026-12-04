@@ -282,6 +282,13 @@ export class IosSidecarClient extends EventEmitter {
     return this.call("webinspector_dom", { udid, appId, pageId, selector, limit }, 20_000);
   }
 
+  async simulateLocation(
+    udid: string,
+    options: { latitude?: number; longitude?: number; clear?: boolean },
+  ): Promise<{ success: boolean; backend: string }> {
+    return this.call("simulate_location", { udid, ...options }, 15_000);
+  }
+
   get sidecarRoot(): string {
     return this.sidecarDir;
   }

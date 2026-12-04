@@ -9,6 +9,7 @@ import type { LogHub } from "../core/log-hub.js";
 import { detectMobileProject } from "../core/project-detector.js";
 import type { DeviceRegistry } from "../drivers/device-registry.js";
 import type { CrashInspector } from "../services/crash-inspector.js";
+import type { DeviceEnvService } from "../services/device-env.js";
 import type { SandboxInspector } from "../services/sandbox-inspector.js";
 import type { SomAnnotator } from "../services/som-annotator.js";
 import type { UiAutomationService } from "../services/ui-automation.js";
@@ -34,6 +35,7 @@ export interface WorkbenchContext {
   crashInspector: CrashInspector;
   sandboxInspector: SandboxInspector;
   webView: WebViewService;
+  deviceEnv?: DeviceEnvService;
 }
 
 const APP_ONLY_META = {
@@ -348,6 +350,8 @@ export function registerWorkbenchApp(server: McpServer, ctx: WorkbenchContext): 
           "sandbox_list",
           "sandbox_read",
           "sandbox_sqlite",
+          "appearance_dark",
+          "appearance_light",
         ]),
         deviceId: z.string(),
         bundleId: z.string().optional(),
@@ -469,6 +473,15 @@ export function registerWorkbenchApp(server: McpServer, ctx: WorkbenchContext): 
                 dbPath: p.dbPath,
                 mode: p.mode,
                 sql: p.sql,
+              })) as unknown as Record<string, unknown>,
+            );
+          case "appearance_dark":
+          case "appearance_light":
+            if (!ctx.deviceEnv) return appJsonResult({ success: false, message: "DeviceEnvService unavailable" });
+            return appJsonResult(
+              (await ctx.deviceEnv.apply(device, {
+                action: "appearance",
+                mode: p.kind === "appearance_dark" ? "dark" : "light",
               })) as unknown as Record<string, unknown>,
             );
         }

@@ -7,6 +7,7 @@ import { ensureDir } from "./core/env.js";
 import { LogHub } from "./core/log-hub.js";
 import { AndroidDriver } from "./drivers/android/android-driver.js";
 import { AndroidUiDriver } from "./drivers/android/android-ui.js";
+import { AndroidWebViewDriver } from "./drivers/android/android-webview.js";
 import { DeviceRegistry } from "./drivers/device-registry.js";
 import { IosDriver } from "./drivers/ios/ios-driver.js";
 import { IosSidecarClient } from "./drivers/ios/sidecar-client.js";
@@ -15,8 +16,11 @@ import { CrashInspector } from "./services/crash-inspector.js";
 import { SandboxInspector } from "./services/sandbox-inspector.js";
 import { SomAnnotator } from "./services/som-annotator.js";
 import { UiAutomationService } from "./services/ui-automation.js";
+import { WebViewService } from "./services/webview-service.js";
 import { registerPhase2Tools } from "./tools/register-phase2-tools.js";
+import { registerPhase3Tools } from "./tools/register-phase3-tools.js";
 import { registerPhase1Tools } from "./tools/register-tools.js";
+import { registerWorkbenchApp } from "./tools/register-workbench.js";
 
 function parseDataDir(argv: string[]): string {
   for (let i = 0; i < argv.length; i++) {
@@ -58,10 +62,12 @@ async function main(): Promise<void> {
   const ui = new UiAutomationService(registry, wda, androidUi, som, dataDir);
   const crashInspector = new CrashInspector(sidecar, logHub, dataDir);
   const sandboxInspector = new SandboxInspector(dataDir);
+  const androidWebView = new AndroidWebViewDriver(logHub);
+  const webView = new WebViewService(androidWebView, sidecar);
 
   const server = new McpServer({
     name: "mobile-pilot",
-    version: "0.2.0",
+    version: "0.4.0",
   });
 
   registerPhase1Tools(server, {
@@ -81,7 +87,25 @@ async function main(): Promise<void> {
     sandboxInspector,
   });
 
+  registerPhase3Tools(server, {
+    registry,
+    webView,
+  });
+
+  registerWorkbenchApp(server, {
+    repoRoot,
+    dataDir,
+    registry,
+    logHub,
+    ui,
+    som,
+    crashInspector,
+    sandboxInspector,
+    webView,
+  });
+
   const cleanup = async (): Promise<void> => {
+    androidWebView.dispose();
     await logHub.dispose().catch(() => {});
     wda.dispose();
     sidecar.dispose();
@@ -94,6 +118,7 @@ async function main(): Promise<void> {
     void cleanup().finally(() => process.exit(0));
   });
   process.on("exit", () => {
+    androidWebView.dispose();
     wda.dispose();
     sidecar.dispose();
   });

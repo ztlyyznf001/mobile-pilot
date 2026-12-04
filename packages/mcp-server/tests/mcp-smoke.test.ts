@@ -11,23 +11,28 @@ const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
 const LAUNCHER = path.join(REPO_ROOT, "packages", "mcp-server", "bin", "mobile-pilot-mcp.sh");
 
 describe("mobile-pilot MCP stdio end-to-end smoke test", () => {
-  it("lists all 19 Phase 1+2 tools and executes project_detect over stdio", async () => {
+  it("lists all Phase 1-4 tools, serves ui:// workbench HTML, and executes open_workbench with {}", async () => {
     const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "mobile-pilot-e2e-"));
     const transport = new StdioClientTransport({
       command: "bash",
       args: [LAUNCHER, `--data-dir=${tmpData}`],
     });
-    const client = new Client({ name: "smoke-test-client", version: "0.2.0" });
+    const client = new Client({ name: "smoke-test-client", version: "0.4.0" });
 
     try {
       await client.connect(transport);
       const { tools } = await client.listTools();
       const names = tools.map((t) => t.name).sort();
       expect(names).toEqual([
+        "app_action",
         "app_build",
         "app_deeplink",
         "app_install",
         "app_lifecycle",
+        "app_log_poll",
+        "app_save_prefs",
+        "app_screen_frame",
+        "app_workbench_state",
         "crash_inspect",
         "device_clipboard",
         "device_connect",
@@ -36,6 +41,7 @@ describe("mobile-pilot MCP stdio end-to-end smoke test", () => {
         "device_permission",
         "device_screenshot",
         "log_query",
+        "open_workbench",
         "project_detect",
         "sandbox_list",
         "sandbox_read",
@@ -43,7 +49,25 @@ describe("mobile-pilot MCP stdio end-to-end smoke test", () => {
         "ui_act",
         "ui_assert",
         "ui_snapshot",
+        "webview_eval",
+        "webview_inspect",
+        "webview_list",
       ]);
+
+      // Verify MCP App resource registration and HTML payload
+      const { resources } = await client.listResources();
+      const wbRes = resources.find((r) => r.uri === "ui://mobile-pilot/workbench.html");
+      expect(wbRes).toBeDefined();
+      expect(wbRes?.mimeType).toBe("text/html;profile=mcp-app");
+
+      const readRes = await client.readResource({ uri: "ui://mobile-pilot/workbench.html" });
+      const html = readRes.contents[0] && "text" in readRes.contents[0] ? readRes.contents[0].text : "";
+      expect(html).toContain("<!doctype html>");
+      expect(html.length).toBeGreaterThan(500);
+
+      // Verify entrypoint contract: open_workbench must work with empty {}
+      const openRes = await client.callTool({ name: "open_workbench", arguments: {} });
+      expect(openRes.isError).toBeFalsy();
 
       const detectRes = await client.callTool({
         name: "project_detect",
@@ -58,5 +82,5 @@ describe("mobile-pilot MCP stdio end-to-end smoke test", () => {
       await client.close().catch(() => {});
       fs.rmSync(tmpData, { recursive: true, force: true });
     }
-  }, 20_000);
+  }, 25_000);
 });

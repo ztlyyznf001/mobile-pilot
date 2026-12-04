@@ -225,6 +225,63 @@ export class IosSidecarClient extends EventEmitter {
     return this.call("pull_crash", { udid, remotePath, outputDir }, 25_000);
   }
 
+  async webinspectorList(udid: string): Promise<{
+    udid: string;
+    backend: string;
+    targets: Array<{
+      id: string;
+      platform: "ios";
+      deviceId: string;
+      appId: string;
+      appName?: string;
+      bundleId?: string;
+      pid?: number;
+      pageId: number;
+      title: string;
+      url: string;
+      type: "page" | "webview" | "service_worker" | "other";
+      backend: string;
+    }>;
+  }> {
+    return this.call("webinspector_list", { udid }, 20_000);
+  }
+
+  async webinspectorEval(
+    udid: string,
+    appId: string,
+    pageId: number,
+    expression: string,
+  ): Promise<{
+    success: boolean;
+    backend: string;
+    resultType?: string;
+    value?: unknown;
+    exception?: string;
+  }> {
+    return this.call("webinspector_eval", { udid, appId, pageId, expression }, 20_000);
+  }
+
+  async webinspectorDom(
+    udid: string,
+    appId: string,
+    pageId: number,
+    selector: string,
+    limit = 20,
+  ): Promise<{
+    success: boolean;
+    backend: string;
+    domMatches: Array<{
+      tag: string;
+      id?: string;
+      classes?: string;
+      text?: string;
+      outerHtml: string;
+    }>;
+    exception?: string;
+  }> {
+    return this.call("webinspector_dom", { udid, appId, pageId, selector, limit }, 20_000);
+  }
+
   get sidecarRoot(): string {
     return this.sidecarDir;
   }

@@ -12,6 +12,7 @@ from .crash_reports import list_crashes, pull_crash
 from .screenshot import list_usbmux_devices, take_screenshot
 from .syslog import SyslogManager
 from .tunnel import DEFAULT_TUNNELD_URL, get_capabilities, get_pymobiledevice3_version, probe_tunneld
+from .webinspector import webinspector_dom_query, webinspector_eval, webinspector_list
 
 ERR_PARSE = -32700
 ERR_INVALID_REQUEST = -32600
@@ -41,6 +42,9 @@ class SidecarServer:
             "screenshot": self._handle_screenshot,
             "list_crashes": self._handle_list_crashes,
             "pull_crash": self._handle_pull_crash,
+            "webinspector_list": self._handle_webinspector_list,
+            "webinspector_eval": self._handle_webinspector_eval,
+            "webinspector_dom": self._handle_webinspector_dom,
         }
 
     def _write_json(self, payload: dict[str, Any]) -> None:
@@ -122,6 +126,47 @@ class SidecarServer:
             udid=str(udid),
             remote_path=str(remote_path),
             output_dir=str(output_dir),
+            tunneld_url=self._tunneld_url,
+        )
+
+    def _handle_webinspector_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._require_pmd3()
+        udid = params.get("udid")
+        if not udid or not isinstance(udid, str):
+            raise ValueError("Missing required parameter: udid")
+        return webinspector_list(udid=udid, tunneld_url=self._tunneld_url)
+
+    def _handle_webinspector_eval(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._require_pmd3()
+        udid = params.get("udid")
+        app_id = params.get("appId")
+        page_id = params.get("pageId")
+        expression = params.get("expression")
+        if not udid or not app_id or page_id is None or not expression:
+            raise ValueError("Missing required parameters: udid, appId, pageId, expression")
+        return webinspector_eval(
+            udid=str(udid),
+            app_id=str(app_id),
+            page_id=int(page_id),
+            expression=str(expression),
+            tunneld_url=self._tunneld_url,
+        )
+
+    def _handle_webinspector_dom(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._require_pmd3()
+        udid = params.get("udid")
+        app_id = params.get("appId")
+        page_id = params.get("pageId")
+        selector = params.get("selector")
+        limit = int(params.get("limit") or 20)
+        if not udid or not app_id or page_id is None or not selector:
+            raise ValueError("Missing required parameters: udid, appId, pageId, selector")
+        return webinspector_dom_query(
+            udid=str(udid),
+            app_id=str(app_id),
+            page_id=int(page_id),
+            selector=str(selector),
+            limit=limit,
             tunneld_url=self._tunneld_url,
         )
 

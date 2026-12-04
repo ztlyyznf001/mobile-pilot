@@ -1,13 +1,13 @@
 {
   "name": "mobile-pilot",
   "displayName": "Mobile Pilot",
-  "version": "0.2.0",
-  "description": "All-in-one iOS and Android real-device debugging, building, log streaming, Set-of-Mark UI automation, crash symbolication, and sandbox/SQLite inspection toolkit.",
+  "version": "0.4.0",
+  "description": "All-in-one iOS and Android real-device debugging & development plugin: builds, live log ring-buffers, Set-of-Mark UI automation, crash symbolication, WebView CDP/WebInspector, sandbox/SQLite inspection, and an interactive side-pane workbench.",
   "logo": "assets/logo.svg",
   "author": "Tianli Zhao",
   "suggestedPrompts": [
-    "Run mobile-doctor to check my iOS and Android real-device debugging environment",
-    "Build, install, and launch this project on my connected real device and check startup logs",
-    "Show connected mobile devices, take a screenshot, and query recent error logs"
+    "Open the Mobile Pilot workbench and check my connected iOS/Android devices",
+    "Build, install, and launch this project on my connected device and inspect startup logs",
+    "Run mobile-debug to inspect crashes, WebView errors, or sandbox SQLite state on device"
   ]
 }

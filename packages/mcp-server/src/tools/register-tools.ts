@@ -14,12 +14,14 @@ import type { LogHub } from "../core/log-hub.js";
 import { detectMobileProject } from "../core/project-detector.js";
 import type { DeviceRegistry } from "../drivers/device-registry.js";
 import type { IosSidecarClient } from "../drivers/ios/sidecar-client.js";
+import type { WdaManager } from "../drivers/ios/wda-manager.js";
 import { buildAndroidApp, buildIosApp } from "../services/builder.js";
 
 export interface ToolContext {
   registry: DeviceRegistry;
   logHub: LogHub;
   sidecar: IosSidecarClient;
+  wda: WdaManager;
   dataDir: string;
 }
 
@@ -129,10 +131,17 @@ export function registerPhase1Tools(server: McpServer, ctx: ToolContext): void {
   // 3. device_connect
   server.tool(
     "device_connect",
-    "Manage physical device connectivity: Android wireless debugging pair/connect, adb reverse port mapping, or iOS 17+ RSD tunnel status check.",
+    "Manage physical/simulator device connectivity: Android wireless debugging pair/connect, adb reverse port mapping, iOS 17+ RSD tunnel check, or iOS WebDriverAgent (WDA) status/managed startup.",
     {
       action: z
-        .enum(["android_wifi_pair", "android_wifi_connect", "android_reverse", "ios_check_tunnel"])
+        .enum([
+          "android_wifi_pair",
+          "android_wifi_connect",
+          "android_reverse",
+          "ios_check_tunnel",
+          "ios_wda_status",
+          "ios_wda_start",
+        ])
         .describe("Connectivity operation to perform."),
       address: z
         .string()
@@ -145,7 +154,7 @@ export function registerPhase1Tools(server: McpServer, ctx: ToolContext): void {
       deviceId: z
         .string()
         .optional()
-        .describe("Target Android device ID for android_reverse."),
+        .describe("Target device ID for android_reverse or ios_wda_*."),
       devicePort: z
         .number()
         .int()
@@ -158,8 +167,32 @@ export function registerPhase1Tools(server: McpServer, ctx: ToolContext): void {
         .positive()
         .optional()
         .describe("Host Mac port receiving reversed traffic (defaults to devicePort)."),
+      wdaProjectPath: z
+        .string()
+        .optional()
+        .describe("Absolute path to WebDriverAgent.xcodeproj (saved once for future ios_wda_start calls)."),
+      teamId: z
+        .string()
+        .optional()
+        .describe("Apple Development Team ID for signing WDA on physical iOS devices."),
+      wdaPort: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe("Local HTTP port for WDA (default: 8100)."),
     },
-    async ({ action, address, pairingCode, deviceId, devicePort, hostPort }) => {
+    async ({
+      action,
+      address,
+      pairingCode,
+      deviceId,
+      devicePort,
+      hostPort,
+      wdaProjectPath,
+      teamId,
+      wdaPort,
+    }) => {
       try {
         if (action === "android_wifi_pair") {
           if (!address || !pairingCode) {
@@ -179,6 +212,22 @@ export function registerPhase1Tools(server: McpServer, ctx: ToolContext): void {
           return jsonText(
             await ctx.registry.android.reversePort(device.id, devicePort, hostPort ?? devicePort),
           );
+        }
+
+        if (action === "ios_wda_status") {
+          const device = await ctx.registry.resolveDevice({ deviceId, platform: "ios" });
+          const status = await ctx.wda.checkStatus(device);
+          return jsonText({ deviceId: device.id, ...status, config: ctx.wda.getConfig() });
+        }
+
+        if (action === "ios_wda_start") {
+          const device = await ctx.registry.resolveDevice({ deviceId, platform: "ios" });
+          const res = await ctx.wda.ensureStarted(device, {
+            ...(wdaProjectPath ? { wdaProjectPath } : {}),
+            ...(teamId ? { teamId } : {}),
+            ...(wdaPort ? { port: wdaPort } : {}),
+          });
+          return jsonText({ deviceId: device.id, ...res });
         }
 
         // ios_check_tunnel

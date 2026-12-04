@@ -6,9 +6,16 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { ensureDir } from "./core/env.js";
 import { LogHub } from "./core/log-hub.js";
 import { AndroidDriver } from "./drivers/android/android-driver.js";
+import { AndroidUiDriver } from "./drivers/android/android-ui.js";
 import { DeviceRegistry } from "./drivers/device-registry.js";
 import { IosDriver } from "./drivers/ios/ios-driver.js";
 import { IosSidecarClient } from "./drivers/ios/sidecar-client.js";
+import { WdaManager } from "./drivers/ios/wda-manager.js";
+import { CrashInspector } from "./services/crash-inspector.js";
+import { SandboxInspector } from "./services/sandbox-inspector.js";
+import { SomAnnotator } from "./services/som-annotator.js";
+import { UiAutomationService } from "./services/ui-automation.js";
+import { registerPhase2Tools } from "./tools/register-phase2-tools.js";
 import { registerPhase1Tools } from "./tools/register-tools.js";
 
 function parseDataDir(argv: string[]): string {
@@ -32,7 +39,6 @@ function resolveRepoRoot(): string {
   if (process.env.MOBILE_PILOT_REPO_ROOT) {
     return process.env.MOBILE_PILOT_REPO_ROOT;
   }
-  // dist/index.js -> packages/mcp-server/dist -> repo root (3 levels up)
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   return path.resolve(__dirname, "..", "..", "..");
 }
@@ -42,25 +48,42 @@ async function main(): Promise<void> {
   const repoRoot = resolveRepoRoot();
 
   const sidecar = new IosSidecarClient(repoRoot);
+  const wda = new WdaManager(dataDir);
   const iosDriver = new IosDriver(sidecar);
   const androidDriver = new AndroidDriver();
+  const androidUi = new AndroidUiDriver();
   const registry = new DeviceRegistry(iosDriver, androidDriver);
   const logHub = new LogHub(sidecar);
+  const som = new SomAnnotator(dataDir);
+  const ui = new UiAutomationService(registry, wda, androidUi, som, dataDir);
+  const crashInspector = new CrashInspector(sidecar, logHub, dataDir);
+  const sandboxInspector = new SandboxInspector(dataDir);
 
   const server = new McpServer({
     name: "mobile-pilot",
-    version: "0.1.0",
+    version: "0.2.0",
   });
 
   registerPhase1Tools(server, {
     registry,
     logHub,
     sidecar,
+    wda,
     dataDir,
+  });
+
+  registerPhase2Tools(server, {
+    registry,
+    wda,
+    androidUi,
+    ui,
+    crashInspector,
+    sandboxInspector,
   });
 
   const cleanup = async (): Promise<void> => {
     await logHub.dispose().catch(() => {});
+    wda.dispose();
     sidecar.dispose();
   };
 
@@ -71,6 +94,7 @@ async function main(): Promise<void> {
     void cleanup().finally(() => process.exit(0));
   });
   process.on("exit", () => {
+    wda.dispose();
     sidecar.dispose();
   });
 

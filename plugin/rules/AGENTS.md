@@ -12,6 +12,8 @@ When debugging, building, installing, or inspecting iOS and Android apps with Mo
 - Prefer `app_build` over raw `xcodebuild` / `gradlew` shell runs so you receive concise structured compiler diagnostics rather than thousands of lines of build chatter. Inspect the returned `logFilePath` selectively only when needed.
 - Always filter `log_query` calls with `sinceCursor`, `sinceSecondsAgo`, `minLevel`, `tag`, `process`, or `regex`, and keep `limit` modest (default 80) so device logs do not flood the context window.
 - Reuse `nextCursor` returned by `log_query` for incremental log polling during bug reproduction loops.
+- Prefer `ui_snapshot(annotate: true)` Set-of-Mark `#targetId` or `text`/`identifier` targeting with `ui_act` instead of guessing raw pixel coordinates.
+- Use `sandbox_sqlite` strictly for read-only inspection (`tables`, `schema`, `SELECT`, `PRAGMA table_info`); never attempt mutating SQL.
 
 ## Physical Device Diagnostics
 - If a physical device action fails due to missing permissions, unauthorized USB debugging, disabled iOS Developer Mode, or inactive iOS 17+ RSD `tunneld`, run `device_doctor` first and present the exact fix command to the user rather than retrying blindly.

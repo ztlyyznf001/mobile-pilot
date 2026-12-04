@@ -8,6 +8,7 @@ import threading
 from typing import Any, Callable, TextIO
 
 from . import __version__
+from .crash_reports import list_crashes, pull_crash
 from .screenshot import list_usbmux_devices, take_screenshot
 from .syslog import SyslogManager
 from .tunnel import DEFAULT_TUNNELD_URL, get_capabilities, get_pymobiledevice3_version, probe_tunneld
@@ -38,6 +39,8 @@ class SidecarServer:
             "syslog_start": self._handle_syslog_start,
             "syslog_stop": self._handle_syslog_stop,
             "screenshot": self._handle_screenshot,
+            "list_crashes": self._handle_list_crashes,
+            "pull_crash": self._handle_pull_crash,
         }
 
     def _write_json(self, payload: dict[str, Any]) -> None:
@@ -93,6 +96,34 @@ class SidecarServer:
         if not udid or not isinstance(udid, str):
             raise ValueError("Missing required parameter: udid")
         return take_screenshot(udid=udid, tunneld_url=self._tunneld_url)
+
+    def _handle_list_crashes(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._require_pmd3()
+        udid = params.get("udid")
+        if not udid or not isinstance(udid, str):
+            raise ValueError("Missing required parameter: udid")
+        process_filter = params.get("processFilter")
+        limit = int(params.get("limit") or 10)
+        return list_crashes(
+            udid=udid,
+            process_filter=str(process_filter) if process_filter else None,
+            limit=limit,
+            tunneld_url=self._tunneld_url,
+        )
+
+    def _handle_pull_crash(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._require_pmd3()
+        udid = params.get("udid")
+        remote_path = params.get("remotePath")
+        output_dir = params.get("outputDir")
+        if not udid or not remote_path or not output_dir:
+            raise ValueError("Missing required parameters: udid, remotePath, outputDir")
+        return pull_crash(
+            udid=str(udid),
+            remote_path=str(remote_path),
+            output_dir=str(output_dir),
+            tunneld_url=self._tunneld_url,
+        )
 
     def handle_line(self, raw_line: str) -> dict[str, Any] | None:
         line = raw_line.strip()

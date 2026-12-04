@@ -1,8 +1,8 @@
 {
   "name": "mobile-pilot",
   "displayName": "Mobile Pilot",
-  "version": "0.1.0",
-  "description": "All-in-one iOS and Android real-device debugging, building, log streaming, and visual inspection toolkit for native and WebView mobile apps.",
+  "version": "0.2.0",
+  "description": "All-in-one iOS and Android real-device debugging, building, log streaming, Set-of-Mark UI automation, crash symbolication, and sandbox/SQLite inspection toolkit.",
   "logo": "assets/logo.svg",
   "author": "Tianli Zhao",
   "suggestedPrompts": [

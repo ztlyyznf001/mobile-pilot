@@ -209,6 +209,22 @@ export class IosSidecarClient extends EventEmitter {
     return this.call("screenshot", { udid }, 20_000);
   }
 
+  async listCrashes(
+    udid: string,
+    processFilter?: string,
+    limit = 10,
+  ): Promise<{ udid: string; backend: string; files: string[] }> {
+    return this.call("list_crashes", { udid, processFilter, limit }, 20_000);
+  }
+
+  async pullCrash(
+    udid: string,
+    remotePath: string,
+    outputDir: string,
+  ): Promise<{ udid: string; backend: string; remotePath: string; localPath: string; exists: boolean }> {
+    return this.call("pull_crash", { udid, remotePath, outputDir }, 25_000);
+  }
+
   get sidecarRoot(): string {
     return this.sidecarDir;
   }

@@ -13,6 +13,7 @@ When debugging, building, installing, or inspecting iOS and Android apps with Mo
 - Always filter `log_query` calls with `sinceCursor`, `sinceSecondsAgo`, `minLevel`, `tag`, `process`, or `regex`, and keep `limit` modest (default 80) so device logs do not flood the context window.
 - Reuse `nextCursor` returned by `log_query` for incremental log polling during bug reproduction loops.
 - Prefer `ui_snapshot(annotate: true)` Set-of-Mark `#targetId` or `text`/`identifier` targeting with `ui_act` instead of guessing raw pixel coordinates.
+- For fast multi-step UI checks, prefer `device_state_brief` (<800 tokens), `ui_act(..., settle: true, returnDiff: true)` (auto-wait + before/after UI diff + error delta in 1 call), `app_prepare_test`, `flow_run`, and `test_run` instead of chaining separate sleep/snapshot/log loops.
 - Use `sandbox_sqlite` strictly for read-only inspection (`tables`, `schema`, `SELECT`, `PRAGMA table_info`); never attempt mutating SQL.
 
 ## Physical Device Diagnostics

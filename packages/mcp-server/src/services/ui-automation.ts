@@ -1,18 +1,25 @@
 import fs from "node:fs";
 import path from "node:path";
 import type {
+  DeviceStateBrief,
+  LogEntry,
   MobileDevice,
   UiActResult,
   UiActionType,
   UiAssertResult,
+  UiDiff,
   UiElement,
   UiSnapshotResult,
+  UiWaitIdleResult,
 } from "@mobile-pilot/shared";
 import { ensureDir } from "../core/env.js";
+import type { LogHub } from "../core/log-hub.js";
 import type { AndroidUiDriver } from "../drivers/android/android-ui.js";
 import type { DeviceRegistry } from "../drivers/device-registry.js";
 import type { WdaManager } from "../drivers/ios/wda-manager.js";
+import type { CrashInspector } from "./crash-inspector.js";
 import type { SomAnnotator } from "./som-annotator.js";
+import { computeUiFingerprint, detectLoadingSpinners, diffUiSnapshots } from "./ui-diff.js";
 import {
   parseAndroidUiXml,
   parseIosWdaJson,
@@ -42,6 +49,23 @@ export interface UiActParams {
   key?: string;
   alertAction?: "accept" | "dismiss";
   maxScrolls?: number;
+  /** Wait for UI tree layout stability after executing the action */
+  settle?: boolean;
+  /** Return before/after UI diff + new error/warn logs emitted during this action */
+  returnDiff?: boolean;
+  settleTimeoutMs?: number;
+}
+
+export interface UiActEnhancedResult extends UiActResult {
+  settled?: boolean;
+  settleElapsedMs?: number;
+  diff?: UiDiff;
+  newWarningsOrErrors?: Array<{
+    level: string;
+    tag?: string;
+    process?: string;
+    message: string;
+  }>;
 }
 
 export class UiAutomationService {
@@ -53,6 +77,7 @@ export class UiAutomationService {
     private readonly androidUi: AndroidUiDriver,
     private readonly som: SomAnnotator,
     private readonly dataDir: string,
+    private readonly logHub?: LogHub,
   ) {}
 
   async snapshot(
@@ -281,7 +306,163 @@ export class UiAutomationService {
     return { x1: w * 0.2, y1: h * 0.5, x2: w * 0.8, y2: h * 0.5 };
   }
 
-  async act(device: MobileDevice, params: UiActParams): Promise<UiActResult> {
+  async waitIdle(
+    device: MobileDevice,
+    options: {
+      timeoutMs?: number;
+      pollIntervalMs?: number;
+      stableFrames?: number;
+      ignoreSpinners?: boolean;
+    } = {},
+  ): Promise<UiWaitIdleResult> {
+    const start = Date.now();
+    const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 6_000, 500), 30_000);
+    const pollMs = Math.min(Math.max(options.pollIntervalMs ?? 350, 150), 2_000);
+    const requiredStable = Math.min(Math.max(options.stableFrames ?? 2, 2), 5);
+    const ignoreSpinners = options.ignoreSpinners ?? false;
+
+    let attempts = 0;
+    let consecutiveMatches = 0;
+    let lastFingerprint = "";
+    let lastSpinners: string[] = [];
+
+    while (true) {
+      attempts++;
+      const { result } = await this.snapshot(device, {
+        includeScreenshot: false,
+        annotate: false,
+      });
+
+      // Graceful settle fallback when UI tree backend (e.g. WDA) is unavailable
+      if (result.elements.length === 0 && result.backend.includes("screenshot-only")) {
+        await new Promise((r) => setTimeout(r, Math.min(600, timeoutMs)));
+        return {
+          settled: true,
+          deviceId: device.id,
+          platform: device.platform,
+          elapsedMs: Date.now() - start,
+          attempts,
+          fingerprint: "screenshot-only-fallback",
+          remainingSpinners: [],
+          message: `UI tree unavailable (${result.backend}); completed timed settle pause.`,
+        };
+      }
+
+      const fp = computeUiFingerprint(result.elements, result.currentScreen);
+      const spinners = ignoreSpinners ? [] : detectLoadingSpinners(result.elements);
+      lastSpinners = spinners;
+
+      if (fp === lastFingerprint && spinners.length === 0) {
+        consecutiveMatches++;
+      } else {
+        consecutiveMatches = spinners.length === 0 ? 1 : 0;
+        lastFingerprint = fp;
+      }
+
+      if (consecutiveMatches >= requiredStable) {
+        return {
+          settled: true,
+          deviceId: device.id,
+          platform: device.platform,
+          elapsedMs: Date.now() - start,
+          attempts,
+          fingerprint: fp,
+          remainingSpinners: [],
+          message: `UI settled after ${Date.now() - start}ms (${attempts} poll(s), fingerprint=${fp})`,
+        };
+      }
+
+      if (Date.now() - start >= timeoutMs) {
+        return {
+          settled: false,
+          deviceId: device.id,
+          platform: device.platform,
+          elapsedMs: Date.now() - start,
+          attempts,
+          fingerprint: fp,
+          remainingSpinners: lastSpinners,
+          message:
+            lastSpinners.length > 0
+              ? `UI did not settle within ${timeoutMs}ms (active spinner(s): ${lastSpinners.join(", ")})`
+              : `UI layout kept changing until ${timeoutMs}ms timeout (${attempts} poll(s))`,
+        };
+      }
+
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
+  }
+
+  async act(device: MobileDevice, params: UiActParams): Promise<UiActEnhancedResult> {
+    const wantDiff = Boolean(params.returnDiff);
+    const wantSettle = Boolean(params.settle || wantDiff);
+
+    let beforeSnap: UiSnapshotResult | undefined;
+    let beforeLogCursor: number | undefined;
+    if (wantDiff) {
+      const cached = this.sessionStore.get(device.id);
+      if (cached && Date.now() - cached.timestamp < 5_000) {
+        beforeSnap = {
+          success: true,
+          deviceId: device.id,
+          platform: device.platform,
+          backend: "cache",
+          rawNodeCount: cached.elements.length,
+          prunedCount: cached.elements.length,
+          elements: cached.elements,
+          compactTree: "",
+          warnings: [],
+          message: "",
+        };
+      } else {
+        beforeSnap = (
+          await this.snapshot(device, { includeScreenshot: false, annotate: false })
+        ).result;
+      }
+      if (this.logHub) {
+        beforeLogCursor = this.logHub.query(device, { limit: 1 }).nextCursor;
+      }
+    }
+
+    const baseResult = await this.executeCoreAct(device, params);
+    if (!baseResult.success || (!wantSettle && !wantDiff)) {
+      return baseResult;
+    }
+
+    const enhanced: UiActEnhancedResult = { ...baseResult };
+
+    if (wantSettle) {
+      const idle = await this.waitIdle(device, {
+        timeoutMs: params.settleTimeoutMs ?? 4_500,
+      });
+      enhanced.settled = idle.settled;
+      enhanced.settleElapsedMs = idle.elapsedMs;
+    }
+
+    if (wantDiff && beforeSnap) {
+      const afterSnap = (
+        await this.snapshot(device, { includeScreenshot: false, annotate: false })
+      ).result;
+      enhanced.diff = diffUiSnapshots(beforeSnap, afterSnap);
+
+      if (this.logHub && beforeLogCursor !== undefined) {
+        const logDelta = this.logHub.query(device, {
+          sinceCursor: beforeLogCursor,
+          minLevel: "warn",
+          limit: 15,
+        });
+        enhanced.newWarningsOrErrors = logDelta.entries.map((e: LogEntry) => ({
+          level: e.level,
+          tag: e.tag,
+          process: e.process,
+          message: e.message.slice(0, 240),
+        }));
+      }
+    }
+
+    return enhanced;
+  }
+
+  private async executeCoreAct(device: MobileDevice, params: UiActParams): Promise<UiActResult> {
     const isIos = device.platform === "ios";
     if (isIos) {
       const status = await this.wda.checkStatus(device);
@@ -544,5 +725,58 @@ export class UiAutomationService {
 
       await new Promise((r) => setTimeout(r, interval));
     }
+  }
+
+  async getStateBrief(
+    device: MobileDevice,
+    options: {
+      logHub: LogHub;
+      crashInspector: CrashInspector;
+      bundleId?: string;
+      workspaceRoot?: string;
+    },
+  ): Promise<DeviceStateBrief> {
+    const [{ result: snap }, crashRes] = await Promise.all([
+      this.snapshot(device, { includeScreenshot: false, annotate: false, maxElements: 30 }),
+      options.crashInspector
+        .inspect({
+          device,
+          bundleId: options.bundleId,
+          workspaceRoot: options.workspaceRoot,
+          limit: 3,
+        })
+        .catch(() => ({ reports: [], message: "" })),
+    ]);
+
+    const logRes = options.logHub.query(device, {
+      minLevel: "warn",
+      limit: 5,
+    });
+
+    const keyElements = snap.elements.slice(0, 20).map((el) => {
+      const label = (el.text ?? el.label ?? el.identifier ?? "").replace(/\s+/g, " ").slice(0, 48);
+      return `#${el.id} [${el.role}]${label ? ` "${label}"` : ""}${el.clickable ? " *" : ""}`;
+    });
+
+    return {
+      deviceId: device.id,
+      deviceName: device.name,
+      platform: device.platform,
+      kind: device.kind,
+      state: device.state,
+      currentScreen: snap.currentScreen,
+      uiBackend: snap.backend,
+      keyElements,
+      recentErrors: logRes.entries.map((e) => ({
+        level: e.level,
+        tag: e.tag,
+        process: e.process,
+        message: e.message.slice(0, 200),
+      })),
+      logCollectorActive: logRes.collectorActive,
+      nextLogCursor: logRes.nextCursor,
+      recentCrashCount: crashRes.reports.length,
+      warnings: snap.warnings,
+    };
   }
 }

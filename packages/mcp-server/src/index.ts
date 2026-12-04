@@ -13,10 +13,13 @@ import { IosDriver } from "./drivers/ios/ios-driver.js";
 import { IosSidecarClient } from "./drivers/ios/sidecar-client.js";
 import { WdaManager } from "./drivers/ios/wda-manager.js";
 import { CrashInspector } from "./services/crash-inspector.js";
+import { FlowRunner } from "./services/flow-runner.js";
 import { SandboxInspector } from "./services/sandbox-inspector.js";
 import { SomAnnotator } from "./services/som-annotator.js";
+import { TestFixtureService } from "./services/test-fixture.js";
 import { UiAutomationService } from "./services/ui-automation.js";
 import { WebViewService } from "./services/webview-service.js";
+import { registerP0TestingTools } from "./tools/register-p0-testing-tools.js";
 import { registerPhase2Tools } from "./tools/register-phase2-tools.js";
 import { registerPhase3Tools } from "./tools/register-phase3-tools.js";
 import { registerPhase1Tools } from "./tools/register-tools.js";
@@ -52,22 +55,24 @@ async function main(): Promise<void> {
   const repoRoot = resolveRepoRoot();
 
   const sidecar = new IosSidecarClient(repoRoot);
-  const wda = new WdaManager(dataDir);
+  const wda = new WdaManager(dataDir, sidecar.sidecarRoot);
   const iosDriver = new IosDriver(sidecar);
   const androidDriver = new AndroidDriver();
   const androidUi = new AndroidUiDriver();
   const registry = new DeviceRegistry(iosDriver, androidDriver);
   const logHub = new LogHub(sidecar);
   const som = new SomAnnotator(dataDir);
-  const ui = new UiAutomationService(registry, wda, androidUi, som, dataDir);
+  const ui = new UiAutomationService(registry, wda, androidUi, som, dataDir, logHub);
   const crashInspector = new CrashInspector(sidecar, logHub, dataDir);
   const sandboxInspector = new SandboxInspector(dataDir);
   const androidWebView = new AndroidWebViewDriver(logHub);
   const webView = new WebViewService(androidWebView, sidecar);
+  const flowRunner = new FlowRunner(registry, ui, logHub, dataDir);
+  const fixtureService = new TestFixtureService(registry, androidUi, ui, logHub);
 
   const server = new McpServer({
     name: "mobile-pilot",
-    version: "0.4.0",
+    version: "0.5.0",
   });
 
   registerPhase1Tools(server, {
@@ -90,6 +95,16 @@ async function main(): Promise<void> {
   registerPhase3Tools(server, {
     registry,
     webView,
+  });
+
+  registerP0TestingTools(server, {
+    registry,
+    ui,
+    logHub,
+    crashInspector,
+    flowRunner,
+    fixtureService,
+    dataDir,
   });
 
   registerWorkbenchApp(server, {

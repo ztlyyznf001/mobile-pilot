@@ -6,3 +6,4 @@ export * from "./types/sidecar.js";
 export * from "./types/ui.js";
 export * from "./types/inspect.js";
 export * from "./types/webview.js";
+export * from "./types/testing.js";

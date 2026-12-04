@@ -115,7 +115,7 @@ export function registerPhase2Tools(server: McpServer, ctx: Phase2ToolContext): 
   // 12. ui_act
   server.tool(
     "ui_act",
-    "Interact with the device UI: tap/double_tap/long_press by Set-of-Mark targetId, text, identifier, or coordinates; swipe or scroll_until target appears; type_text (supports Chinese/Unicode); press_key; handle system alerts.",
+    "Interact with the device UI: tap/double_tap/long_press by Set-of-Mark targetId, text, identifier, or coordinates; swipe or scroll_until target appears; type_text (supports Chinese/Unicode); press_key; handle system alerts. Set settle=true to auto-wait for UI stability and returnDiff=true to receive before/after UI diff + new warn/error logs in one call.",
     {
       action: UiActionTypeSchema.describe("Action to execute on the device."),
       platform: PlatformSchema.optional().describe("Target platform."),
@@ -133,6 +133,9 @@ export function registerPhase2Tools(server: McpServer, ctx: Phase2ToolContext): 
       key: z.string().optional().describe("Key name for press_key (back, home, enter, backspace, volume_up, volume_down)."),
       alertAction: z.enum(["accept", "dismiss"]).optional().describe("Action for system alert dialogs."),
       maxScrolls: z.number().int().min(1).max(15).optional().describe("Maximum scroll attempts for scroll_until."),
+      settle: z.boolean().optional().describe("Auto-wait for UI layout idle + no spinners after acting."),
+      returnDiff: z.boolean().optional().describe("Return compact before/after UI diff + new warn/error logs in this single response (implies settle=true)."),
+      settleTimeoutMs: z.number().int().min(500).max(15000).optional().describe("Timeout for post-action settle wait (default 4500ms)."),
     },
     async (params) => {
       try {

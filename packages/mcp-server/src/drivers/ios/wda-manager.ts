@@ -23,11 +23,84 @@ interface ManagedWdaProcess {
 export class WdaManager {
   private readonly configPath: string;
   private readonly derivedDir: string;
+  private readonly srcDir: string;
   private readonly sessions = new Map<string, ManagedWdaProcess>();
 
-  constructor(private readonly dataDir: string) {
+  constructor(
+    private readonly dataDir: string,
+    private readonly sidecarRoot?: string,
+  ) {
     this.configPath = path.join(dataDir, "wda-config.json");
     this.derivedDir = ensureDir(path.join(dataDir, "wda-derived"));
+    this.srcDir = path.join(dataDir, "wda-src");
+  }
+
+  async detectLocalTeamId(): Promise<string | undefined> {
+    const res = await execCommand("security", ["find-identity", "-v", "-p", "codesigning"], {
+      timeoutMs: 6_000,
+    });
+    if (res.exitCode !== 0) return undefined;
+    for (const line of res.stdout.split(/\r?\n/)) {
+      if (!/Apple Development|iPhone Developer/i.test(line)) continue;
+      const m = line.match(/\(([A-Z0-9]{10})\)/);
+      if (m?.[1]) return m[1];
+    }
+    return undefined;
+  }
+
+  /**
+   * One-click bootstrap: shallow-clones appium/WebDriverAgent into ${dataDir}/wda-src
+   * if absent, auto-detects Apple Development Team ID for physical devices, prebuilds,
+   * and starts WDA.
+   */
+  async bootstrap(
+    device: MobileDevice,
+    options: {
+      teamId?: string;
+      port?: number;
+      repoUrl?: string;
+    } = {},
+  ): Promise<{ ready: boolean; baseUrl: string; wdaProjectPath?: string; teamId?: string; message: string }> {
+    const existingCfg = this.getConfig();
+    let projectPath = existingCfg.wdaProjectPath;
+
+    if (!projectPath || !fs.existsSync(projectPath)) {
+      const defaultProj = path.join(this.srcDir, "WebDriverAgent.xcodeproj");
+      if (!fs.existsSync(defaultProj)) {
+        const repoUrl = options.repoUrl ?? "https://github.com/appium/WebDriverAgent.git";
+        fs.rmSync(this.srcDir, { recursive: true, force: true });
+        const cloneRes = await execCommand(
+          "git",
+          ["clone", "--depth", "1", repoUrl, this.srcDir],
+          { timeoutMs: 120_000 },
+        );
+        if (cloneRes.exitCode !== 0 || !fs.existsSync(defaultProj)) {
+          return {
+            ready: false,
+            baseUrl: this.getBaseUrl(device),
+            message: `Failed to clone WebDriverAgent from ${repoUrl}: ${(cloneRes.stderr || cloneRes.stdout).trim()}`,
+          };
+        }
+      }
+      projectPath = defaultProj;
+    }
+
+    let teamId = options.teamId ?? existingCfg.teamId;
+    if (device.kind === "physical" && !teamId) {
+      teamId = await this.detectLocalTeamId();
+    }
+
+    const res = await this.ensureStarted(device, {
+      wdaProjectPath: projectPath,
+      teamId,
+      port: options.port,
+    });
+
+    return {
+      ...res,
+      wdaProjectPath: projectPath,
+      teamId,
+    };
   }
 
   getConfig(): WdaConfig {
@@ -171,15 +244,26 @@ export class WdaManager {
       },
     );
 
-    // For physical iOS devices, forward localhost:<port> -> device:8100 via iproxy if available
+    // For physical iOS devices, forward localhost:<port> -> device:8100 via pymobiledevice3 or iproxy
     let forwardProc: ChildProcess | undefined;
     if (device.kind === "physical") {
-      const iproxy = resolveExecutable("iproxy", env);
-      if (iproxy) {
-        forwardProc = spawn(iproxy, [`${port}:8100`, "-u", device.udid ?? device.id], {
-          env,
-          stdio: "ignore",
-        });
+      const pmd3Bin = this.sidecarRoot
+        ? path.join(this.sidecarRoot, ".venv", "bin", "pymobiledevice3")
+        : undefined;
+      if (pmd3Bin && fs.existsSync(pmd3Bin)) {
+        forwardProc = spawn(
+          pmd3Bin,
+          ["usbmux", "forward", String(port), "8100", "--serial", device.udid ?? device.id],
+          { env, stdio: "ignore" },
+        );
+      } else {
+        const iproxy = resolveExecutable("iproxy", env);
+        if (iproxy) {
+          forwardProc = spawn(iproxy, [`${port}:8100`, "-u", device.udid ?? device.id], {
+            env,
+            stdio: "ignore",
+          });
+        }
       }
     }
 

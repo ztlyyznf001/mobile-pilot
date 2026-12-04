@@ -141,6 +141,7 @@ export function registerPhase1Tools(server: McpServer, ctx: ToolContext): void {
           "ios_check_tunnel",
           "ios_wda_status",
           "ios_wda_start",
+          "ios_wda_bootstrap",
         ])
         .describe("Connectivity operation to perform."),
       address: z
@@ -181,6 +182,10 @@ export function registerPhase1Tools(server: McpServer, ctx: ToolContext): void {
         .positive()
         .optional()
         .describe("Local HTTP port for WDA (default: 8100)."),
+      repoUrl: z
+        .string()
+        .optional()
+        .describe("Optional Git URL override for ios_wda_bootstrap (defaults to appium/WebDriverAgent)."),
     },
     async ({
       action,
@@ -192,6 +197,7 @@ export function registerPhase1Tools(server: McpServer, ctx: ToolContext): void {
       wdaProjectPath,
       teamId,
       wdaPort,
+      repoUrl,
     }) => {
       try {
         if (action === "android_wifi_pair") {
@@ -226,6 +232,16 @@ export function registerPhase1Tools(server: McpServer, ctx: ToolContext): void {
             ...(wdaProjectPath ? { wdaProjectPath } : {}),
             ...(teamId ? { teamId } : {}),
             ...(wdaPort ? { port: wdaPort } : {}),
+          });
+          return jsonText({ deviceId: device.id, ...res });
+        }
+
+        if (action === "ios_wda_bootstrap") {
+          const device = await ctx.registry.resolveDevice({ deviceId, platform: "ios" });
+          const res = await ctx.wda.bootstrap(device, {
+            teamId,
+            port: wdaPort,
+            repoUrl,
           });
           return jsonText({ deviceId: device.id, ...res });
         }

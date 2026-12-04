@@ -102,4 +102,42 @@ describe("parseIosWdaJson & UiSessionStore", () => {
     expect(store.findElement("sim-1", { identifier: "player_name" })?.value).toBe("例如 Leo");
     expect(store.findElement("sim-1", { targetId: 1 })?.role).toBe("TextField");
   });
+
+  it("handles already-unwrapped Appium WDA root with value: null and CGRect frame strings", () => {
+    const unwrappedRoot = {
+      type: "Application",
+      label: "MINI XI",
+      value: null,
+      frame: "{{0, 0}, {402, 874}}",
+      isVisible: "1",
+      isEnabled: "1",
+      children: [
+        {
+          type: "Button",
+          label: "拍照",
+          name: "拍照",
+          rawIdentifier: "btn_camera",
+          value: null,
+          frame: "{{110, 434}, {86, 37}}",
+          isVisible: "1",
+          isEnabled: "1",
+        },
+      ],
+    };
+    const parsed = parseIosWdaJson(unwrappedRoot);
+    expect(parsed.activeApp).toBe("MINI XI");
+    expect(parsed.screenWidth).toBe(402);
+    expect(parsed.screenHeight).toBe(874);
+    const pruned = pruneUiTree(parsed.nodes, {
+      screenWidth: parsed.screenWidth,
+      screenHeight: parsed.screenHeight,
+    });
+    expect(pruned.elements).toHaveLength(1);
+    expect(pruned.elements[0]).toMatchObject({
+      role: "Button",
+      text: "拍照",
+      identifier: "btn_camera",
+      bounds: { x: 110, y: 434, width: 86, height: 37 },
+    });
+  });
 });

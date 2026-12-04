@@ -137,14 +137,28 @@ interface WdaJsonNode {
   type?: string;
   name?: string | null;
   label?: string | null;
+  rawIdentifier?: string | null;
   value?: string | number | boolean | null;
   isEnabled?: string | boolean;
   isVisible?: string | boolean;
   isAccessible?: string | boolean;
   isFocused?: string | boolean;
   isSelected?: string | boolean;
+  frame?: string;
   rect?: { x?: number; y?: number; width?: number; height?: number };
   children?: WdaJsonNode[];
+}
+
+function parseCgRectString(frame?: string): UiBounds | null {
+  if (!frame) return null;
+  const m = frame.match(/\{\{\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\}\s*,\s*\{\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\}\}/);
+  if (!m) return null;
+  return {
+    x: Math.round(Number(m[1])),
+    y: Math.round(Number(m[2])),
+    width: Math.round(Number(m[3])),
+    height: Math.round(Number(m[4])),
+  };
 }
 
 function asBool(val: unknown, fallback = false): boolean {
@@ -185,8 +199,14 @@ export function parseIosWdaJson(root: unknown): {
   let screenHeight: number | undefined;
   let activeApp: string | undefined;
 
+  // Only unwrap outer WDA HTTP envelope `{ value: { type: ... } }`, never a node's own `value: null`
   const actualRoot =
-    root && typeof root === "object" && "value" in root
+    root &&
+    typeof root === "object" &&
+    !("type" in root) &&
+    "value" in root &&
+    (root as { value?: unknown }).value &&
+    typeof (root as { value?: unknown }).value === "object"
       ? (root as { value: WdaJsonNode }).value
       : (root as WdaJsonNode);
 
@@ -194,16 +214,19 @@ export function parseIosWdaJson(root: unknown): {
     if (!node || typeof node !== "object") return;
 
     const role = simplifyRole(node.type ?? "Other");
-    const rect = node.rect ?? {};
-    const bounds: UiBounds = {
-      x: Math.round(Number(rect.x ?? 0)),
-      y: Math.round(Number(rect.y ?? 0)),
-      width: Math.round(Number(rect.width ?? 0)),
-      height: Math.round(Number(rect.height ?? 0)),
-    };
+    const parsedFrame = parseCgRectString(node.frame);
+    const rect = node.rect;
+    const bounds: UiBounds = rect
+      ? {
+          x: Math.round(Number(rect.x ?? 0)),
+          y: Math.round(Number(rect.y ?? 0)),
+          width: Math.round(Number(rect.width ?? 0)),
+          height: Math.round(Number(rect.height ?? 0)),
+        }
+      : parsedFrame ?? { x: 0, y: 0, width: 0, height: 0 };
 
     if (role.toLowerCase() === "application") {
-      if (node.name) activeApp = String(node.name);
+      if (node.name || node.label) activeApp = String(node.name ?? node.label);
       if (bounds.width > 0 && bounds.height > 0) {
         screenWidth = bounds.width;
         screenHeight = bounds.height;
@@ -214,6 +237,7 @@ export function parseIosWdaJson(root: unknown): {
     const enabled = asBool(node.isEnabled, true);
     const label = node.label ? String(node.label).trim() : undefined;
     const name = node.name ? String(node.name).trim() : undefined;
+    const rawId = node.rawIdentifier ? String(node.rawIdentifier).trim() : undefined;
     const value =
       node.value !== null && node.value !== undefined && String(node.value).trim()
         ? String(node.value).trim()
@@ -227,7 +251,8 @@ export function parseIosWdaJson(root: unknown): {
       text: label || undefined,
       label: name && name !== label ? name : undefined,
       value,
-      identifier: name && /^[a-zA-Z0-9_.-]+$/.test(name) ? name : undefined,
+      identifier:
+        rawId || (name && /^[a-zA-Z0-9_.-]+$/.test(name) ? name : undefined),
       bounds,
       clickable,
       enabled,

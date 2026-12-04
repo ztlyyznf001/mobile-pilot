@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "mobile-pilot": {
+      "command": "bash",
+      "args": [
+        "${PLUGIN_ROOT}/bin/mobile-pilot-mcp.sh",
+        "--data-dir=${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

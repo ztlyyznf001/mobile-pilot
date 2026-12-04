@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="bolt" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="100%" stop-color="#F97316"/>
+    </linearGradient>
+  </defs>
+  <!-- ~10% margin baked in: content spans 14..114 -->
+  <rect x="14" y="14" width="100" height="100" rx="24" fill="url(#bg)"/>
+  <!-- Phone chassis -->
+  <rect x="38" y="26" width="52" height="76" rx="10" fill="#0F172A" stroke="#E2E8F0" stroke-width="3"/>
+  <!-- Dynamic pill / speaker -->
+  <rect x="56" y="32" width="16" height="3.5" rx="1.75" fill="#475569"/>
+  <!-- Radar/pilot ring -->
+  <circle cx="64" cy="64" r="18" fill="none" stroke="#38BDF8" stroke-width="2.5" stroke-dasharray="6 4"/>
+  <!-- Debugging lightning bolt -->
+  <path d="M67 48 L53 66 H63 L60 80 L75 61 H65 Z" fill="url(#bolt)"/>
+  <!-- Home bar -->
+  <rect x="54" y="95" width="20" height="3" rx="1.5" fill="#94A3B8"/>
+</svg>

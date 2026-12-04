@@ -1,0 +1,13 @@
+{
+  "name": "mobile-pilot",
+  "displayName": "Mobile Pilot",
+  "version": "0.1.0",
+  "description": "All-in-one iOS and Android real-device debugging, building, log streaming, and visual inspection toolkit for native and WebView mobile apps.",
+  "logo": "assets/logo.svg",
+  "author": "Tianli Zhao",
+  "suggestedPrompts": [
+    "Run mobile-doctor to check my iOS and Android real-device debugging environment",
+    "Build, install, and launch this project on my connected real device and check startup logs",
+    "Show connected mobile devices, take a screenshot, and query recent error logs"
+  ]
+}

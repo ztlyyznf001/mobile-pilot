@@ -17,6 +17,7 @@ interface DeviceLogState {
   buffer: LogRingBuffer;
   active: boolean;
   backend: string;
+  filterKey?: string;
   child?: ChildProcessWithoutNullStreams;
   sidecarUdid?: string;
 }
@@ -166,11 +167,21 @@ export class LogHub {
 
   async startCollector(
     device: MobileDevice,
-    options: { processFilter?: string } = {},
+    options: { processFilter?: string; pid?: number; forceRestart?: boolean } = {},
   ): Promise<{ active: boolean; backend: string; note?: string }> {
     const state = this.getOrCreate(device.id, device.platform);
+    const nextFilterKey = `${options.pid ?? ""}|${options.processFilter ?? ""}`;
     if (state.active) {
-      return { active: true, backend: state.backend };
+      const shouldRestart =
+        options.forceRestart ||
+        (device.platform === "ios" &&
+          device.kind === "simulator" &&
+          Boolean(options.pid || options.processFilter) &&
+          state.filterKey !== nextFilterKey);
+      if (!shouldRestart) {
+        return { active: true, backend: state.backend };
+      }
+      await this.stopCollector(device.id);
     }
 
     const env = buildEnrichedEnv();
@@ -207,6 +218,17 @@ export class LogHub {
     // iOS Simulator: xcrun simctl spawn <udid> log stream --style ndjson
     if (device.kind === "simulator") {
       const xcrun = resolveExecutable("xcrun", env) ?? "xcrun";
+      const predicates: string[] = [];
+      if (options.pid) {
+        predicates.push(`processID == ${options.pid}`);
+      }
+      if (options.processFilter) {
+        const safeProc = options.processFilter.replace(/["\\]/g, "");
+        predicates.push(`process CONTAINS[c] "${safeProc}"`);
+      }
+
+      // Use debug level when scoped to a process/PID; default to info globally so OS daemons don't flood the ring buffer
+      const streamLevel = predicates.length > 0 ? "debug" : "info";
       const args = [
         "simctl",
         "spawn",
@@ -216,15 +238,19 @@ export class LogHub {
         "--style",
         "ndjson",
         "--level",
-        "debug",
+        streamLevel,
       ];
-      if (options.processFilter) {
-        args.push("--predicate", `process CONTAINS[c] "${options.processFilter}"`);
+      if (predicates.length > 0) {
+        args.push("--predicate", predicates.join(" OR "));
       }
       const child = spawn(xcrun, args, { env, stdio: ["pipe", "pipe", "pipe"] });
       state.child = child;
       state.active = true;
-      state.backend = "simctl-log-stream";
+      state.filterKey = nextFilterKey;
+      state.backend =
+        predicates.length > 0
+          ? `simctl-log-stream(scoped:${options.processFilter ?? options.pid})`
+          : "simctl-log-stream(info)";
 
       const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
       rl.on("line", (line) => {

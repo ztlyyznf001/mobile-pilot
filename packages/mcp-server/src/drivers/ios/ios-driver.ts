@@ -30,6 +30,7 @@ interface DevicectlDevice {
     marketingName?: string;
     productType?: string;
     platform?: string;
+    reality?: string;
     cpuType?: { name?: string };
   };
   connectionProperties?: {
@@ -45,6 +46,15 @@ interface SimctlDevice {
   state: string;
   isAvailable?: boolean;
   deviceTypeIdentifier?: string;
+}
+
+export function isPhysicalDevicectlDevice(d: DevicectlDevice): boolean {
+  const reality = (d.hardwareProperties?.reality ?? "").toLowerCase();
+  if (reality === "simulated" || reality === "virtual") return false;
+  const transport = (d.connectionProperties?.transportType ?? "").toLowerCase();
+  if (transport === "samemachine") return false;
+  const platform = (d.hardwareProperties?.platform ?? "iOS").toLowerCase();
+  return platform === "ios" || platform === "ipados";
 }
 
 function mapConnectionType(raw?: string): ConnectionType {
@@ -99,8 +109,7 @@ export class IosDriver implements PlatformDriver {
 
       const devices: MobileDevice[] = [];
       for (const d of rawDevices) {
-        const platform = (d.hardwareProperties?.platform ?? "iOS").toLowerCase();
-        if (platform !== "ios" && platform !== "ipados") continue;
+        if (!isPhysicalDevicectlDevice(d)) continue;
 
         const udid = d.hardwareProperties?.udid ?? d.identifier ?? "";
         if (!udid) continue;
@@ -209,7 +218,9 @@ export class IosDriver implements PlatformDriver {
       this.listPhysicalDevices(sidecarCaps),
       this.listSimulators(),
     ]);
-    return [...physical, ...simulators];
+    const simIds = new Set(simulators.map((s) => s.id));
+    const filteredPhysical = physical.filter((p) => !simIds.has(p.id));
+    return [...filteredPhysical, ...simulators];
   }
 
   async doctorChecks(): Promise<DoctorCheckItem[]> {

@@ -387,9 +387,16 @@ export function registerPhase1Tools(server: McpServer, ctx: ToolContext): void {
           env,
         });
 
-        // Automatically start background log collector when launching an app
+        // Automatically start background log collector scoped to the launched app when possible
         if (result.success && (action === "launch" || action === "restart")) {
-          await ctx.logHub.startCollector(device).catch(() => {});
+          const shortProc = targetBundle.split(".").at(-1);
+          await ctx.logHub
+            .startCollector(device, {
+              pid: result.pid,
+              processFilter: shortProc,
+              forceRestart: device.platform === "ios" && device.kind === "simulator",
+            })
+            .catch(() => {});
         }
 
         return jsonText(result);

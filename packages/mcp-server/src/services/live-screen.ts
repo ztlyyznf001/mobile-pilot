@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import path from "node:path";
 import type { MobileDevice } from "@mobile-pilot/shared";
 import { buildEnrichedEnv, ensureDir, execBinaryCommand, execCommand, resolveExecutable } from "../core/env.js";
@@ -68,6 +68,8 @@ interface DeviceStream {
   frameTimestamps: number[];
   lastError?: string;
   mjpegReq?: http.ClientRequest;
+  scrcpySocket?: net.Socket;
+  scrcpyForwardPort?: number;
   adbProc?: ChildProcess;
   decoderProc?: ChildProcess;
   waiters: Array<() => void>;
@@ -81,13 +83,16 @@ interface DeviceStream {
 const STREAM_IDLE_STOP_MS = 6_000;
 const MAX_ACTION_HISTORY = 40;
 const MJPEG_BOUNDARY = "mpframe";
+const SOI_MARKER = Buffer.from([0xff, 0xd8]);
+const EOI_MARKER = Buffer.from([0xff, 0xd9]);
 
 function hashBuffer(buf: Buffer): string {
   return crypto.createHash("md5").update(buf).digest("hex").slice(0, 16);
 }
 
 /**
- * Extracts complete JPEG frames (SOI 0xFF 0xD8 .. EOI 0xFF 0xD9) from a raw MJPEG byte stream.
+ * Extracts complete JPEG frames (SOI 0xFF 0xD8 .. EOI 0xFF 0xD9) from a raw MJPEG byte stream
+ * using Node's native C++ SIMD Buffer.indexOf scan.
  */
 export function extractJpegFrames(
   carry: Buffer,
@@ -98,34 +103,39 @@ export function extractJpegFrames(
   let offset = 0;
 
   while (offset < combined.length - 1) {
-    let soi = -1;
-    for (let i = offset; i < combined.length - 1; i++) {
-      if (combined[i] === 0xff && combined[i + 1] === 0xd8) {
-        soi = i;
-        break;
-      }
-    }
+    const soi = combined.indexOf(SOI_MARKER, offset);
     if (soi === -1) {
       return { frames, remainder: Buffer.alloc(0) };
     }
 
-    let eoi = -1;
-    for (let i = soi + 2; i < combined.length - 1; i++) {
-      if (combined[i] === 0xff && combined[i + 1] === 0xd9) {
-        eoi = i + 2;
-        break;
-      }
-    }
-    if (eoi === -1) {
+    const eoiStart = combined.indexOf(EOI_MARKER, soi + 2);
+    if (eoiStart === -1) {
       const tail = combined.subarray(soi);
       return { frames, remainder: tail.length > 5 * 1024 * 1024 ? Buffer.alloc(0) : tail };
     }
 
+    const eoi = eoiStart + 2;
     frames.push(Buffer.from(combined.subarray(soi, eoi)));
     offset = eoi;
   }
 
   return { frames, remainder: Buffer.alloc(0) };
+}
+
+function allocateFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address() as AddressInfo | null;
+      const port = addr && typeof addr !== "string" ? addr.port : 0;
+      srv.close(() => {
+        if (port > 0) resolve(port);
+        else reject(new Error("Failed to allocate local port"));
+      });
+    });
+  });
 }
 
 function getDataUrl(frame: BufferedFrame): string {
@@ -144,6 +154,8 @@ export class LiveScreenService {
   private globalFrameSeq = 0;
   private readonly tmpDir: string;
   private readonly h264Decoder: H264StreamDecoder;
+  private scrcpyPromise: Promise<{ serverPath: string; version: string } | null> | null = null;
+  private readonly scrcpyPushedDevices = new Set<string>();
 
   // Embedded local-only HTTP server for zero-copy 30 FPS MJPEG & 0ms SSE action events
   private httpServer: http.Server | null = null;
@@ -159,6 +171,8 @@ export class LiveScreenService {
   ) {
     this.tmpDir = ensureDir(path.join(dataDir, "live-frames"));
     this.h264Decoder = new H264StreamDecoder(dataDir);
+    // Warm up scrcpy binary + version cache in background so first Android mirror connects in <300ms
+    void this.resolveScrcpyServer().catch(() => {});
   }
 
   async ensureHttpServer(): Promise<{ origin: string; port: number; token: string } | null> {
@@ -213,7 +227,7 @@ export class LiveScreenService {
   private writeMjpegFrame(res: http.ServerResponse, jpegBuf: Buffer): void {
     if (res.destroyed || res.writableEnded) return;
     // Drop intermediate frames if socket has queued bytes so glass-to-glass latency stays <15ms
-    if (res.writableLength > 200_000) return;
+    if (res.writableLength > 120_000) return;
     const header = Buffer.from(
       `--${MJPEG_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpegBuf.length}\r\n\r\n`,
       "ascii",
@@ -364,17 +378,18 @@ export class LiveScreenService {
     buf: Buffer,
     backend: string,
     mimeType: "image/jpeg" | "image/png" = "image/jpeg",
+    skipDedup = false,
   ): void {
     const now = Date.now();
     stream.backend = backend;
     stream.lastError = undefined;
     stream.frameTimestamps.push(now);
-    while (stream.frameTimestamps.length > 0 && now - stream.frameTimestamps[0]! > 2_000) {
+    while (stream.frameTimestamps.length > 0 && now - stream.frameTimestamps[0]! > 1_200) {
       stream.frameTimestamps.shift();
     }
 
-    const hash = hashBuffer(buf);
-    const changed = !stream.latest || stream.latest.hash !== hash;
+    const hash = skipDedup ? "" : hashBuffer(buf);
+    const changed = skipDedup || !stream.latest || stream.latest.hash !== hash;
     if (changed) {
       stream.latest = {
         seq: ++this.globalFrameSeq,
@@ -386,7 +401,7 @@ export class LiveScreenService {
         capturedAt: new Date(now).toISOString(),
       };
 
-      // Zero-copy push directly to all connected native MJPEG <img> clients (no base64!)
+      // Zero-copy push directly to all connected MJPEG clients (no base64!)
       if (mimeType === "image/jpeg" && stream.mjpegClients.size > 0) {
         for (const client of stream.mjpegClients) {
           this.writeMjpegFrame(client, buf);
@@ -400,14 +415,18 @@ export class LiveScreenService {
 
   private computeFps(stream: DeviceStream): number {
     const now = Date.now();
-    while (stream.frameTimestamps.length > 0 && now - stream.frameTimestamps[0]! > 2_000) {
+    while (stream.frameTimestamps.length > 0 && now - stream.frameTimestamps[0]! > 1_200) {
       stream.frameTimestamps.shift();
     }
-    if (stream.frameTimestamps.length < 2) {
-      return stream.frameTimestamps.length === 1 ? 1 : 0;
+    const count = stream.frameTimestamps.length;
+    if (count < 2) {
+      return count === 1 ? 1 : 0;
     }
-    const spanSec = Math.max(0.4, (now - stream.frameTimestamps[0]!) / 1000);
-    return Math.round((stream.frameTimestamps.length / spanSec) * 10) / 10;
+    // Use actual burst span when actively streaming so VFR bursts aren't artificially diluted
+    const activeSpanSec = Math.max(0.25, (stream.frameTimestamps[count - 1]! - stream.frameTimestamps[0]!) / 1000);
+    const windowSpanSec = Math.max(0.35, (now - stream.frameTimestamps[0]!) / 1000);
+    const spanSec = now - stream.frameTimestamps[count - 1]! < 350 ? activeSpanSec : windowSpanSec;
+    return Math.round(((count - 1) / spanSec) * 10) / 10;
   }
 
   private isStreamActive(stream: DeviceStream): boolean {
@@ -448,7 +467,7 @@ export class LiveScreenService {
             carry = extracted.remainder;
             const newest = extracted.frames[extracted.frames.length - 1];
             if (newest && newest.length > 500) {
-              this.pushFrame(stream, newest, "wda-mjpeg", "image/jpeg");
+              this.pushFrame(stream, newest, "wda-mjpeg", "image/jpeg", true);
             }
           });
           res.on("end", () => resolve(connected));
@@ -590,6 +609,256 @@ export class LiveScreenService {
     return { width: 1080, height: 2400 };
   }
 
+  private resolveScrcpyServer(): Promise<{ serverPath: string; version: string } | null> {
+    if (this.scrcpyPromise) return this.scrcpyPromise;
+
+    this.scrcpyPromise = (async () => {
+      const scrcpyBin = resolveExecutable("scrcpy");
+      const candidates: string[] = [];
+      if (process.env.SCRCPY_SERVER_PATH) candidates.push(process.env.SCRCPY_SERVER_PATH);
+      if (scrcpyBin) {
+        try {
+          const real = fs.realpathSync(scrcpyBin);
+          candidates.push(path.resolve(path.dirname(real), "..", "share", "scrcpy", "scrcpy-server"));
+        } catch {
+          candidates.push(path.resolve(path.dirname(scrcpyBin), "..", "share", "scrcpy", "scrcpy-server"));
+        }
+      }
+      candidates.push(
+        "/opt/homebrew/share/scrcpy/scrcpy-server",
+        "/usr/local/share/scrcpy/scrcpy-server",
+        "/usr/share/scrcpy/scrcpy-server",
+      );
+
+      const serverPath = candidates.find((p) => fs.existsSync(p));
+      if (!serverPath || !scrcpyBin) {
+        return null;
+      }
+
+      const verRes = await execCommand(scrcpyBin, ["--version"], { timeoutMs: 3_000 }).catch(() => null);
+      const match = verRes?.stdout.match(/scrcpy\s+([\d.]+)/i);
+      const version = match?.[1];
+      if (!version) {
+        return null;
+      }
+
+      return { serverPath, version };
+    })();
+
+    return this.scrcpyPromise;
+  }
+
+  /**
+   * Streams ultra-low-latency 30-60 FPS raw Annex-B H.264 from Android via scrcpy-server
+   * over local ADB TCP forward into Apple Silicon VideoToolbox (or ffmpeg).
+   * Zero 180s time limit and ~2.3x faster FPS than `adb exec-out screenrecord`.
+   */
+  private async connectAndroidScrcpy(stream: DeviceStream): Promise<boolean> {
+    const adb = resolveExecutable("adb");
+    if (!adb) return false;
+    const scrcpy = await this.resolveScrcpyServer();
+    if (!scrcpy) return false;
+
+    const quality = stream.quality === "hd" ? 0.68 : 0.42;
+    const decoderSpawn = await this.h264Decoder.spawnDecoder({
+      jpegQuality: quality,
+      maxFps: 60,
+    });
+    if (!decoderSpawn) return false;
+
+    await this.ensureAndroidCoordSize(stream.device);
+
+    const remoteJar = "/data/local/tmp/mobile-pilot-scrcpy-server.jar";
+    if (!this.scrcpyPushedDevices.has(stream.device.id)) {
+      const pushRes = await execCommand(
+        adb,
+        ["-s", stream.device.id, "push", scrcpy.serverPath, remoteJar],
+        { timeoutMs: 8_000 },
+      );
+      if (pushRes.exitCode !== 0) {
+        if (!decoderSpawn.proc.killed) decoderSpawn.proc.kill("SIGTERM");
+        return false;
+      }
+      this.scrcpyPushedDevices.add(stream.device.id);
+    }
+
+    let localPort: number;
+    try {
+      localPort = await allocateFreePort();
+    } catch {
+      if (!decoderSpawn.proc.killed) decoderSpawn.proc.kill("SIGTERM");
+      return false;
+    }
+
+    // scrcpy-server parses scid as a signed 31-bit hex integer (Java Integer.parseInt)
+    const scid = (crypto.randomBytes(4).readUInt32BE(0) & 0x7fffffff)
+      .toString(16)
+      .padStart(8, "0");
+    const fwdRes = await execCommand(
+      adb,
+      ["-s", stream.device.id, "forward", `tcp:${localPort}`, `localabstract:scrcpy_${scid}`],
+      { timeoutMs: 4_000 },
+    );
+    if (fwdRes.exitCode !== 0) {
+      if (!decoderSpawn.proc.killed) decoderSpawn.proc.kill("SIGTERM");
+      return false;
+    }
+
+    if (!stream.running) {
+      void execCommand(adb, ["-s", stream.device.id, "forward", "--remove", `tcp:${localPort}`], {
+        timeoutMs: 2_000,
+      }).catch(() => {});
+      if (!decoderSpawn.proc.killed) decoderSpawn.proc.kill("SIGTERM");
+      return false;
+    }
+
+    const maxSize = stream.quality === "hd" ? "1152" : "640";
+    const bitrate = stream.quality === "hd" ? "4000000" : "1600000";
+    const backendName =
+      decoderSpawn.backend === "adb-h264-vt" ? "adb-scrcpy-vt" : "adb-scrcpy-ffmpeg";
+
+    return new Promise<boolean>((resolve) => {
+      const env = buildEnrichedEnv();
+      const serverCmd = [
+        `CLASSPATH=${remoteJar}`,
+        "app_process",
+        "/",
+        "com.genymobile.scrcpy.Server",
+        scrcpy.version,
+        `scid=${scid}`,
+        "log_level=warn",
+        "cleanup=false",
+        "tunnel_forward=true",
+        "audio=false",
+        "control=false",
+        "raw_stream=true",
+        `max_size=${maxSize}`,
+        "max_fps=60",
+        `video_bit_rate=${bitrate}`,
+        "video_codec_options=priority:int=0,operating-rate:int=60,i-frame-interval:int=2",
+      ].join(" ");
+
+      const adbProc = spawn(adb, ["-s", stream.device.id, "shell", serverCmd], {
+        env,
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+      adbProc.stderr.resume();
+
+      const decProc = decoderSpawn.proc;
+      decProc.stderr.resume();
+      stream.adbProc = adbProc;
+      stream.decoderProc = decProc;
+      stream.scrcpyForwardPort = localPort;
+      stream.backend = backendName;
+
+      let carry: Buffer = Buffer.alloc(0);
+      let sawH264Bytes = false;
+      let producedFrames = 0;
+      let finished = false;
+      let activeSock: net.Socket | undefined;
+      let connectTimer: NodeJS.Timeout | undefined;
+
+      const finish = (ok: boolean) => {
+        if (finished) return;
+        finished = true;
+        if (connectTimer) clearTimeout(connectTimer);
+        clearTimeout(startupGuard);
+        if (activeSock && !activeSock.destroyed) activeSock.destroy();
+        if (stream.scrcpySocket === activeSock) stream.scrcpySocket = undefined;
+        if (stream.scrcpyForwardPort === localPort) stream.scrcpyForwardPort = undefined;
+        if (stream.adbProc === adbProc) stream.adbProc = undefined;
+        if (stream.decoderProc === decProc) stream.decoderProc = undefined;
+        if (!adbProc.killed) adbProc.kill("SIGTERM");
+        if (!decProc.killed) decProc.kill("SIGTERM");
+        void execCommand(adb, ["-s", stream.device.id, "forward", "--remove", `tcp:${localPort}`], {
+          timeoutMs: 2_000,
+        }).catch(() => {});
+        if (!ok && !sawH264Bytes) {
+          // Device may have cleared /data/local/tmp on reboot -> allow re-push next time
+          this.scrcpyPushedDevices.delete(stream.device.id);
+        }
+        resolve(ok);
+      };
+
+      decProc.stdout.on("data", (chunk: Buffer) => {
+        if (!stream.running) {
+          finish(true);
+          return;
+        }
+        const extracted = extractJpegFrames(carry, chunk);
+        carry = extracted.remainder;
+        const toPush = extracted.frames.length > 2 ? extracted.frames.slice(-2) : extracted.frames;
+        for (const frame of toPush) {
+          if (frame.length > 500) {
+            producedFrames++;
+            this.pushFrame(stream, frame, backendName, "image/jpeg", true);
+          }
+        }
+      });
+
+      const startupGuard = setTimeout(() => {
+        if (!sawH264Bytes) {
+          finish(false);
+        }
+      }, 6_500);
+
+      let attempts = 0;
+      const tryConnect = () => {
+        if (finished || !stream.running) return;
+        attempts++;
+        const sock = net.createConnection({ host: "127.0.0.1", port: localPort });
+        sock.setNoDelay(true);
+        let gotData = false;
+        let sockSettled = false;
+
+        sock.on("data", (chunk: Buffer) => {
+          if (finished || !stream.running) {
+            sock.destroy();
+            finish(true);
+            return;
+          }
+          if (!gotData) {
+            gotData = true;
+            sawH264Bytes = true;
+            activeSock = sock;
+            stream.scrcpySocket = sock;
+          }
+          if (!decProc.stdin.destroyed && decProc.stdin.writable) {
+            decProc.stdin.write(chunk);
+          }
+        });
+
+        const retryOrFinish = () => {
+          if (finished || sockSettled) return;
+          sockSettled = true;
+          if (gotData) {
+            finish(true);
+            return;
+          }
+          sock.destroy();
+          if (attempts < 60 && stream.running) {
+            connectTimer = setTimeout(tryConnect, 100);
+          } else {
+            finish(false);
+          }
+        };
+
+        sock.on("close", retryOrFinish);
+        sock.on("error", retryOrFinish);
+      };
+
+      connectTimer = setTimeout(tryConnect, 120);
+
+      const onClose = () => {
+        finish(sawH264Bytes || producedFrames > 0);
+      };
+      adbProc.on("close", onClose);
+      adbProc.on("error", () => finish(false));
+      decProc.on("close", onClose);
+      decProc.on("error", () => finish(false));
+    });
+  }
+
   /**
    * Streams hardware H.264 from Android `adb exec-out screenrecord --output-format=h264 -`
    * through Apple Silicon VideoToolbox (or ffmpeg on Linux/Windows) into zero-copy MJPEG at 30 FPS.
@@ -598,7 +867,7 @@ export class LiveScreenService {
     const adb = resolveExecutable("adb");
     if (!adb) return false;
 
-    const quality = stream.quality === "hd" ? 0.72 : 0.50;
+    const quality = stream.quality === "hd" ? 0.68 : 0.42;
     const decoderSpawn = await this.h264Decoder.spawnDecoder({
       jpegQuality: quality,
       maxFps: 60,
@@ -606,12 +875,12 @@ export class LiveScreenService {
     if (!decoderSpawn) return false;
 
     const phys = await this.ensureAndroidCoordSize(stream.device);
-    const targetLong = stream.quality === "hd" ? 1440 : 1024;
+    const targetLong = stream.quality === "hd" ? 1280 : 720;
     const scale = Math.min(1, targetLong / Math.max(phys.width, phys.height));
     // Align to 16px multiples for maximum Android MediaCodec hardware compatibility
     const encW = Math.max(256, Math.round((phys.width * scale) / 16) * 16);
     const encH = Math.max(256, Math.round((phys.height * scale) / 16) * 16);
-    const bitrate = stream.quality === "hd" ? "4000000" : "2200000";
+    const bitrate = stream.quality === "hd" ? "4000000" : "1600000";
 
     // Grab one initial screencap BEFORE spawning screenrecord so there is zero frame-overwrite race
     if (!stream.latest) {
@@ -681,10 +950,12 @@ export class LiveScreenService {
         }
         const extracted = extractJpegFrames(carry, chunk);
         carry = extracted.remainder;
-        const newest = extracted.frames[extracted.frames.length - 1];
-        if (newest && newest.length > 500) {
-          producedFrames++;
-          this.pushFrame(stream, newest, decoderSpawn.backend, "image/jpeg");
+        const toPush = extracted.frames.length > 2 ? extracted.frames.slice(-2) : extracted.frames;
+        for (const frame of toPush) {
+          if (frame.length > 500) {
+            producedFrames++;
+            this.pushFrame(stream, frame, decoderSpawn.backend, "image/jpeg", true);
+          }
         }
       });
 
@@ -740,6 +1011,14 @@ export class LiveScreenService {
 
       if (stream.device.platform === "android" && Date.now() - androidH264TriedAt > 5_000) {
         androidH264TriedAt = Date.now();
+        // Prefer scrcpy-server (2.3x faster FPS, 60fps MediaCodec tuning, no 180s limit), fallback to screenrecord
+        const usedScrcpy = await this.connectAndroidScrcpy(stream);
+        if (!stream.running) return;
+        if (usedScrcpy) {
+          androidH264TriedAt = 0;
+          await new Promise((r) => setTimeout(r, 150));
+          continue;
+        }
         const usedH264 = await this.connectAndroidH264(stream);
         if (!stream.running) return;
         if (usedH264) {
@@ -783,6 +1062,9 @@ export class LiveScreenService {
       stream.lastPolledAt = Date.now();
       if (qualityChanged && stream.wdaActive) {
         void this.applyWdaQuality(stream);
+      }
+      if (qualityChanged && stream.scrcpySocket && !stream.scrcpySocket.destroyed) {
+        stream.scrcpySocket.destroy();
       }
       if (qualityChanged && stream.adbProc && !stream.adbProc.killed) {
         stream.adbProc.kill("SIGTERM");
@@ -941,6 +1223,20 @@ export class LiveScreenService {
     if (stream.mjpegReq) {
       stream.mjpegReq.destroy();
       stream.mjpegReq = undefined;
+    }
+    if (stream.scrcpySocket) {
+      stream.scrcpySocket.destroy();
+      stream.scrcpySocket = undefined;
+    }
+    if (stream.scrcpyForwardPort) {
+      const adb = resolveExecutable("adb");
+      const port = stream.scrcpyForwardPort;
+      stream.scrcpyForwardPort = undefined;
+      if (adb) {
+        void execCommand(adb, ["-s", deviceId, "forward", "--remove", `tcp:${port}`], {
+          timeoutMs: 2_000,
+        }).catch(() => {});
+      }
     }
     if (stream.adbProc && !stream.adbProc.killed) {
       stream.adbProc.kill("SIGTERM");

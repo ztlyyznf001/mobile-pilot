@@ -284,21 +284,24 @@ export function registerWorkbenchApp(server: McpServer, ctx: WorkbenchContext): 
         }
       }
 
-      return appJsonResult({
-        success: result.success,
-        deviceId: device.id,
-        platform: device.platform,
-        backend: result.backend,
-        currentScreen: result.currentScreen,
-        coordWidth: result.screenWidth ?? (device.platform === "ios" ? 393 : 1080),
-        coordHeight: result.screenHeight ?? (device.platform === "ios" ? 852 : 2400),
-        elements: result.elements,
-        screenshotPath: result.screenshotPath,
-        warnings: result.warnings,
-        imageDataUrl:
-          imageBase64 && imageMimeType ? `data:${imageMimeType};base64,${imageBase64}` : undefined,
-        capturedAt: new Date().toISOString(),
-      });
+      return appJsonResult(
+        {
+          success: result.success,
+          deviceId: device.id,
+          platform: device.platform,
+          backend: result.backend,
+          currentScreen: result.currentScreen,
+          coordWidth: result.screenWidth ?? (device.platform === "ios" ? 393 : 1080),
+          coordHeight: result.screenHeight ?? (device.platform === "ios" ? 852 : 2400),
+          elements: result.elements,
+          screenshotPath: result.screenshotPath,
+          warnings: result.warnings,
+          imageDataUrl:
+            imageBase64 && imageMimeType ? `data:${imageMimeType};base64,${imageBase64}` : undefined,
+          capturedAt: new Date().toISOString(),
+        },
+        "ok",
+      );
     },
   );
 
@@ -333,7 +336,7 @@ export function registerWorkbenchApp(server: McpServer, ctx: WorkbenchContext): 
         quality,
         waitForChangeMs,
       });
-      return appJsonResult(live as unknown as Record<string, unknown>);
+      return appJsonResult(live as unknown as Record<string, unknown>, "ok");
     },
   );
 

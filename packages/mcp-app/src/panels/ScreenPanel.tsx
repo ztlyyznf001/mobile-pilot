@@ -37,6 +37,8 @@ const BACKEND_LABEL: Record<string, string> = {
   "wda-mjpeg": "WDA MJPEG",
   "wda-http": "WDA HTTP",
   "simctl-live": "Simctl",
+  "adb-scrcpy-vt": "Android scrcpy",
+  "adb-scrcpy-ffmpeg": "Android scrcpy",
   "adb-h264-vt": "Android H.264",
   "adb-h264-ffmpeg": "Android H.264",
   "adb-screencap": "ADB Live",
@@ -71,24 +73,33 @@ function extractJpegsFromChunk(
 ): { frames: Uint8Array[]; remainder: Uint8Array } {
   const buf = concatBytes(carry, chunk);
   const frames: Uint8Array[] = [];
+  const len = buf.length;
   let offset = 0;
 
-  while (offset < buf.length - 1) {
+  while (offset < len - 1) {
     let soi = -1;
-    for (let i = offset; i < buf.length - 1; i++) {
-      if (buf[i] === 0xff && buf[i + 1] === 0xd8) {
-        soi = i;
+    let scan = offset;
+    while (scan < len - 1) {
+      const idx = buf.indexOf(0xff, scan);
+      if (idx === -1 || idx >= len - 1) break;
+      if (buf[idx + 1] === 0xd8) {
+        soi = idx;
         break;
       }
+      scan = idx + 1;
     }
     if (soi === -1) return { frames, remainder: new Uint8Array(0) };
 
     let eoi = -1;
-    for (let i = soi + 2; i < buf.length - 1; i++) {
-      if (buf[i] === 0xff && buf[i + 1] === 0xd9) {
-        eoi = i + 2;
+    scan = soi + 2;
+    while (scan < len - 1) {
+      const idx = buf.indexOf(0xff, scan);
+      if (idx === -1 || idx >= len - 1) break;
+      if (buf[idx + 1] === 0xd9) {
+        eoi = idx + 2;
         break;
       }
+      scan = idx + 1;
     }
     if (eoi === -1) {
       const tail = buf.slice(soi);
@@ -144,6 +155,8 @@ export const ScreenPanel: React.FC<Props> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const decodingRef = useRef<boolean>(false);
   const pendingBlobRef = useRef<Blob | null>(null);
+  const readyBitmapRef = useRef<ImageBitmap | null>(null);
+  const rafIdRef = useRef<number>(0);
   const mountedRef = useRef<boolean>(true);
   const seqRef = useRef<number>(0);
   const actionSeqRef = useRef<number>(0);
@@ -153,16 +166,46 @@ export const ScreenPanel: React.FC<Props> = ({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (rafIdRef.current) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = 0;
+      }
+      if (readyBitmapRef.current) {
+        readyBitmapRef.current.close();
+        readyBitmapRef.current = null;
+      }
     };
   }, []);
 
   /**
-   * Flicker-free offscreen GPU bitmap decode + atomic canvas draw inside requestAnimationFrame.
-   * Retains previous frame pixels continuously with zero DOM src swaps and zero React re-renders.
+   * Decoupled GPU bitmap decode + atomic vsync Canvas paint (full 60/120 FPS, zero flicker).
+   * Decoding runs continuously without blocking on rAF; rAF always paints only the freshest decoded frame.
    */
   const enqueueBlob = useCallback((blob: Blob) => {
     pendingBlobRef.current = blob;
     if (decodingRef.current) return;
+
+    const schedulePaint = () => {
+      if (rafIdRef.current) return;
+      rafIdRef.current = requestAnimationFrame(() => {
+        rafIdRef.current = 0;
+        const bmp = readyBitmapRef.current;
+        readyBitmapRef.current = null;
+        if (!bmp) return;
+        const canvas = canvasRef.current;
+        if (canvas) {
+          if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+            canvas.width = bmp.width;
+            canvas.height = bmp.height;
+          }
+          const ctx = canvas.getContext("2d", { alpha: false });
+          if (ctx) {
+            ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+          }
+        }
+        bmp.close();
+      });
+    };
 
     const drain = async () => {
       decodingRef.current = true;
@@ -176,24 +219,11 @@ export const ScreenPanel: React.FC<Props> = ({
               bmp.close();
               return;
             }
-            await new Promise<void>((resolve) => {
-              requestAnimationFrame(() => {
-                const canvas = canvasRef.current;
-                if (canvas) {
-                  // Only resize backing store when actual dimensions change, then draw immediately in the same tick
-                  if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-                    canvas.width = bmp.width;
-                    canvas.height = bmp.height;
-                  }
-                  const ctx = canvas.getContext("2d", { alpha: false });
-                  if (ctx) {
-                    ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
-                  }
-                }
-                bmp.close();
-                resolve();
-              });
-            });
+            if (readyBitmapRef.current) {
+              readyBitmapRef.current.close();
+            }
+            readyBitmapRef.current = bmp;
+            schedulePaint();
             setHasFrame((prev) => (prev ? prev : true));
           } catch {
             // Skip malformed frame without touching currently displayed canvas pixels
@@ -490,7 +520,9 @@ export const ScreenPanel: React.FC<Props> = ({
             setLiveError("");
             if (!res.unchanged && res.imageDataUrl) {
               seqRef.current = res.seq;
-              enqueueDataUrl(res.imageDataUrl);
+              const imgUrl = res.imageDataUrl;
+              // Overlap base64/GPU decode with the next long-poll IPC request for maximum FPS
+              queueMicrotask(() => enqueueDataUrl(imgUrl));
             }
           } else if (res.error) {
             setLiveError(res.error);
@@ -697,6 +729,7 @@ export const ScreenPanel: React.FC<Props> = ({
   const isFastStream =
     liveBackend === "wda-mjpeg" ||
     liveBackend === "wda-http" ||
+    liveBackend.startsWith("adb-scrcpy") ||
     liveBackend.startsWith("adb-h264") ||
     transport === "direct";
   const backendLabel = BACKEND_LABEL[liveBackend] ?? (liveBackend || "connecting");

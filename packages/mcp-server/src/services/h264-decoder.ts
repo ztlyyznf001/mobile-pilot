@@ -5,10 +5,10 @@ import { buildEnrichedEnv, ensureDir, execCommand, resolveExecutable } from "../
 
 /**
  * Zero-dependency macOS Apple Silicon / Intel VideoToolbox hardware H.264 Annex-B -> MJPEG
- * streaming decoder compiled once into ${dataDir}/bin/h264-to-mjpeg-v1.
+ * streaming decoder compiled once with `-O` into ${dataDir}/bin/h264-to-mjpeg-v4.
  *
- * Reads raw Annex-B H.264 from stdin (e.g. `adb exec-out screenrecord --output-format=h264 -`)
- * and emits raw JPEG frames (FF D8 .. FF D9) to stdout at 30+ FPS (~2ms/frame on Apple Silicon).
+ * Reads raw Annex-B H.264 from stdin (scrcpy-server raw_stream or adb screenrecord)
+ * and emits raw JPEG frames (FF D8 .. FF D9) to stdout at 30-60 FPS (~1-2ms/frame on Apple Silicon).
  */
 const H264_TO_MJPEG_SWIFT = String.raw`
 import Foundation
@@ -223,26 +223,30 @@ var readChunk = [UInt8](repeating: 0, count: 65_536)
 func findStartCode(_ data: [UInt8], from start: Int) -> (pos: Int, len: Int)? {
   let count = data.count
   if count < start + 3 { return nil }
-  var i = start
-  while i < count - 2 {
-    if data[i] == 0 && data[i + 1] == 0 {
-      if data[i + 2] == 1 {
-        return (i, 3)
+  return data.withUnsafeBufferPointer { ptr in
+    guard let base = ptr.baseAddress else { return nil }
+    var i = start
+    let limit = count - 2
+    while i < limit {
+      if base[i] == 0 && base[i + 1] == 0 {
+        if base[i + 2] == 1 {
+          return (i, 3)
+        }
+        if i + 3 < count && base[i + 2] == 0 && base[i + 3] == 1 {
+          return (i, 4)
+        }
       }
-      if i + 3 < count && data[i + 2] == 0 && data[i + 3] == 1 {
-        return (i, 4)
-      }
+      i += 1
     }
-    i += 1
+    return nil
   }
-  return nil
 }
 
 while true {
   var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
-  let ready = Darwin.poll(&pfd, 1, 15)
+  let ready = Darwin.poll(&pfd, 1, 25)
   if ready == 0 {
-    // 15ms idle on stdin: flush complete trailing NAL so static/final frames land immediately
+    // 25ms idle on stdin: flush complete trailing NAL so static/final frames land immediately
     if let first = findStartCode(buffer, from: 0) {
       let nalStart = first.pos + first.len
       if nalStart < buffer.count {
@@ -314,7 +318,7 @@ export class H264StreamDecoder {
       return this.binaryPath;
     }
     const binDir = ensureDir(path.join(this.dataDir, "bin"));
-    const outBin = path.join(binDir, "h264-to-mjpeg-v3");
+    const outBin = path.join(binDir, "h264-to-mjpeg-v4");
     if (fs.existsSync(outBin)) {
       this.binaryPath = outBin;
       return outBin;
@@ -327,12 +331,12 @@ export class H264StreamDecoder {
     if (!swiftc) return null;
 
     this.compilePromise = (async () => {
-      const srcFile = path.join(binDir, "h264-to-mjpeg-v3.swift");
+      const srcFile = path.join(binDir, "h264-to-mjpeg-v4.swift");
       const moduleCacheDir = ensureDir(path.join(binDir, "module-cache"));
       fs.writeFileSync(srcFile, H264_TO_MJPEG_SWIFT, "utf8");
       const res = await execCommand(
         swiftc,
-        ["-Onone", "-module-cache-path", moduleCacheDir, srcFile, "-o", outBin],
+        ["-O", "-module-cache-path", moduleCacheDir, srcFile, "-o", outBin],
         {
           timeoutMs: 45_000,
           env: {

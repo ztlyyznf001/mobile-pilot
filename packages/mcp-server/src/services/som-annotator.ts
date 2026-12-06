@@ -161,6 +161,9 @@ export class SomAnnotator {
   constructor(private readonly dataDir: string) {}
 
   private async ensureBinary(): Promise<string | null> {
+    if (process.platform !== "darwin") {
+      return null;
+    }
     if (this.binaryPath && fs.existsSync(this.binaryPath)) {
       return this.binaryPath;
     }

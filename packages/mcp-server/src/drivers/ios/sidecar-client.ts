@@ -21,11 +21,28 @@ export class IosSidecarClient extends EventEmitter {
   private nextId = 1;
   private readonly pending = new Map<number, PendingCall>();
   private readonly sidecarDir: string;
+  private readonly dataVenvDir?: string;
   private lastStderr: string[] = [];
 
-  constructor(repoRoot: string) {
+  constructor(pluginRoot: string, dataDir?: string) {
     super();
-    this.sidecarDir = path.join(repoRoot, "packages", "ios-sidecar");
+    this.sidecarDir = IosSidecarClient.resolveSidecarDir(pluginRoot);
+    this.dataVenvDir = dataDir ? path.join(dataDir, "ios-sidecar-venv") : undefined;
+  }
+
+  private static resolveSidecarDir(pluginRoot: string): string {
+    const candidates = [
+      process.env.MOBILE_PILOT_SIDECAR_DIR,
+      path.join(pluginRoot, "packages", "ios-sidecar"),
+      path.join(pluginRoot, "ios-sidecar"),
+    ].filter((p): p is string => Boolean(p));
+
+    for (const dir of candidates) {
+      if (fs.existsSync(path.join(dir, "mobile_pilot_ios", "server.py"))) {
+        return dir;
+      }
+    }
+    return candidates[0] ?? path.join(pluginRoot, "packages", "ios-sidecar");
   }
 
   private resolveLaunchCommand(): { command: string; args: string[]; env: NodeJS.ProcessEnv } {
@@ -34,15 +51,6 @@ export class IosSidecarClient extends EventEmitter {
       PYTHONPATH: this.sidecarDir,
     });
 
-    const venvPython = path.join(this.sidecarDir, ".venv", "bin", "python");
-    if (fs.existsSync(venvPython)) {
-      return {
-        command: venvPython,
-        args: ["-m", "mobile_pilot_ios.server"],
-        env,
-      };
-    }
-
     const customPython = process.env.MOBILE_PILOT_IOS_PYTHON;
     if (customPython && fs.existsSync(customPython)) {
       return {
@@ -50,6 +58,21 @@ export class IosSidecarClient extends EventEmitter {
         args: ["-m", "mobile_pilot_ios.server"],
         env,
       };
+    }
+
+    const pythonCandidates = [
+      this.dataVenvDir ? path.join(this.dataVenvDir, "bin", "python") : undefined,
+      path.join(this.sidecarDir, ".venv", "bin", "python"),
+    ].filter((p): p is string => Boolean(p));
+
+    for (const venvPython of pythonCandidates) {
+      if (fs.existsSync(venvPython)) {
+        return {
+          command: venvPython,
+          args: ["-m", "mobile_pilot_ios.server"],
+          env,
+        };
+      }
     }
 
     const python3 = resolveExecutable("python3", env) ?? "/usr/bin/python3";
@@ -293,8 +316,34 @@ export class IosSidecarClient extends EventEmitter {
     return this.sidecarDir;
   }
 
+  get venvDir(): string {
+    if (this.dataVenvDir && fs.existsSync(path.join(this.dataVenvDir, "bin", "python"))) {
+      return this.dataVenvDir;
+    }
+    const localVenv = path.join(this.sidecarDir, ".venv");
+    if (fs.existsSync(path.join(localVenv, "bin", "python"))) {
+      return localVenv;
+    }
+    return this.dataVenvDir ?? localVenv;
+  }
+
+  get pymobiledevice3Bin(): string {
+    return path.join(this.venvDir, "bin", "pymobiledevice3");
+  }
+
+  get syncCommand(): string {
+    if (this.dataVenvDir) {
+      return `UV_PROJECT_ENVIRONMENT="${this.dataVenvDir}" uv sync --directory "${this.sidecarDir}"`;
+    }
+    return `uv sync --directory "${this.sidecarDir}"`;
+  }
+
+  get tunneldCommand(): string {
+    return `sudo "${this.pymobiledevice3Bin}" remote tunneld`;
+  }
+
   get hasVenv(): boolean {
-    return fs.existsSync(path.join(this.sidecarDir, ".venv", "bin", "python"));
+    return fs.existsSync(path.join(this.venvDir, "bin", "python"));
   }
 
   dispose(): void {

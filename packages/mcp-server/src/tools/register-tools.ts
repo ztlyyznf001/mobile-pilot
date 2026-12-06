@@ -252,7 +252,7 @@ export function registerPhase1Tools(server: McpServer, ctx: ToolContext): void {
           ...tunnel,
           hint: tunnel.reachable
             ? "iOS 17+ RSD tunneld is active."
-            : `Start tunneld in a terminal with sudo: sudo ${path.join(ctx.sidecar.sidecarRoot, ".venv", "bin", "pymobiledevice3")} remote tunneld`,
+            : `Start tunneld in a terminal with sudo: ${ctx.sidecar.tunneldCommand}`,
         });
       } catch (err) {
         return errorResult(`device_connect failed: ${err instanceof Error ? err.message : String(err)}`);

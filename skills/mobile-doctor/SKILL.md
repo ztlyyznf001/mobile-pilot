@@ -16,14 +16,12 @@ Run a structured health check of both iOS and Android physical-device toolchains
 
 1. Call the `device_doctor` MCP tool to collect toolchain checks and currently detected devices.
 2. Summarize results in a compact status table grouped by **iOS**, **iOS Python Sidecar**, **Android**, and **Connected Devices**.
-3. For any item with status `error` or `warn`, provide the exact remediation steps:
-   - **Missing `pymobiledevice3` in sidecar**:
-     Offer to run (or instruct the user to run):
-     `uv sync --directory /Users/zhaotianli/Documents/work/mobile-pilot/packages/ios-sidecar`
-   - **iOS 17+ RSD Tunnel (`tunneld`) not running**:
-     Explain that iOS 17+ live syslog, physical screenshots, and WebInspector require a local privileged tunnel started once per reboot:
-     `sudo /Users/zhaotianli/Documents/work/mobile-pilot/packages/ios-sidecar/.venv/bin/pymobiledevice3 remote tunneld`
-     Note that basic `xcodebuild` and `devicectl` install/launch still work without `tunneld`.
+3. For any item with status `error` or `warn`, surface the exact `fixCommand` / `fixHint` returned by `device_doctor`:
+   - **Missing `pymobiledevice3` in sidecar (`sidecar.python`)**:
+     Present the exact `fixCommand` reported by `device_doctor` (which installs into the writable plugin data venv via `uv sync` without modifying a read-only plugin directory). If PyPI is slow on the user's network, note that they can prepend `UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple` or their preferred mirror.
+   - **iOS 17+ RSD Tunnel (`sidecar.tunneld`) not running**:
+     Explain that iOS 17+ physical-device live syslog, screenshots, GPS simulation, and WebInspector require a local privileged tunnel started once per reboot using the exact `fixCommand` returned by `device_doctor` (`sudo "<venv>/bin/pymobiledevice3" remote tunneld`).
+     Note that basic `xcodebuild`, `devicectl` install/launch, and iOS Simulators still work without `tunneld`.
    - **iOS Developer Mode disabled or device untrusted**:
      Guide user: Settings -> Privacy & Security -> Developer Mode -> On, then unlock and tap Trust on the Mac prompt.
    - **Android device `unauthorized`**:

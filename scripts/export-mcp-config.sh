@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN_PATH="${REPO_ROOT}/packages/mcp-server/bin/mobile-pilot-mcp.sh"
+BIN_PATH="${REPO_ROOT}/bin/mobile-pilot-mcp.sh"
 DATA_DIR="${HOME}/.mobile-pilot/data"
 
 cat <<EOF

@@ -308,7 +308,7 @@ export class IosDriver implements PlatformDriver {
           : `Python ${caps.pythonVersion} running, but pymobiledevice3 is NOT installed yet`,
         fixCommand: caps.pymobiledevice3Installed
           ? undefined
-          : `uv sync --directory ${this.sidecar.sidecarRoot}`,
+          : this.sidecar.syncCommand,
       });
 
       checks.push({
@@ -321,7 +321,7 @@ export class IosDriver implements PlatformDriver {
           : `Not running at ${caps.tunneldUrl} (needed for iOS 17+ live syslog, physical screenshot & WebInspector)`,
         fixCommand: caps.tunneldReachable
           ? undefined
-          : `sudo ${path.join(this.sidecar.sidecarRoot, ".venv", "bin", "pymobiledevice3")} remote tunneld`,
+          : this.sidecar.tunneldCommand,
       });
     } catch (err) {
       checks.push({
@@ -330,7 +330,7 @@ export class IosDriver implements PlatformDriver {
         name: "iOS Python Sidecar",
         status: "error",
         detail: err instanceof Error ? err.message : String(err),
-        fixCommand: `uv sync --directory ${this.sidecar.sidecarRoot}`,
+        fixCommand: this.sidecar.syncCommand,
       });
     }
 

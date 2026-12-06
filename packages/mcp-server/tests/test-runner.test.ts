@@ -4,11 +4,11 @@ import { parseJunitXml, parseXcodeTestOutput } from "../src/services/test-runner
 describe("parseXcodeTestOutput", () => {
   it("extracts XCTest pass/fail/skip counts and file:line assertion details", () => {
     const raw = `
-Test Suite 'MiniXITests' started at 2026-12-05 00:30:00.000
-Test Case '-[MiniXITests testProfileCreation]' passed (0.014 seconds).
-/Users/dev/MiniXI/Tests/MiniXITests.swift:48: error: -[MiniXITests testRatingCalculation] : XCTAssertEqual failed: ("88") is not equal to ("94")
-Test Case '-[MiniXITests testRatingCalculation]' failed (0.032 seconds).
-Test Case '-[MiniXITests testLegacyMigration]' skipped (0.001 seconds).
+Test Suite 'DemoAppTests' started at 2026-12-05 00:30:00.000
+Test Case '-[DemoAppTests testProfileCreation]' passed (0.014 seconds).
+/workspace/DemoApp/Tests/DemoAppTests.swift:48: error: -[DemoAppTests testRatingCalculation] : XCTAssertEqual failed: ("88") is not equal to ("94")
+Test Case '-[DemoAppTests testRatingCalculation]' failed (0.032 seconds).
+Test Case '-[DemoAppTests testLegacyMigration]' skipped (0.001 seconds).
 `;
     const parsed = parseXcodeTestOutput(raw);
     expect(parsed.totalCount).toBe(3);
@@ -16,9 +16,9 @@ Test Case '-[MiniXITests testLegacyMigration]' skipped (0.001 seconds).
     expect(parsed.failedCount).toBe(1);
     expect(parsed.skippedCount).toBe(1);
     expect(parsed.failures[0]).toMatchObject({
-      suite: "MiniXITests",
+      suite: "DemoAppTests",
       name: "testRatingCalculation",
-      file: "/Users/dev/MiniXI/Tests/MiniXITests.swift",
+      file: "/workspace/DemoApp/Tests/DemoAppTests.swift",
       line: 48,
     });
     expect(parsed.failures[0]?.message).toContain("XCTAssertEqual failed");

@@ -77,6 +77,7 @@ function readWorkbenchHtml(repoRoot: string): string {
   const envHtml = process.env.MOBILE_PILOT_APP_HTML;
   const candidates = [
     envHtml,
+    path.join(repoRoot, "bundle", "workbench.html"),
     path.join(repoRoot, "packages", "mcp-app", "dist", "index.html"),
   ].filter((p): p is string => Boolean(p));
 
@@ -91,7 +92,7 @@ function readWorkbenchHtml(repoRoot: string): string {
   <head><meta charset="utf-8"><title>Mobile Pilot Workbench</title></head>
   <body style="font-family:system-ui,sans-serif;padding:24px;">
     <h2>Mobile Pilot Workbench bundle not built</h2>
-    <p>Run <code>npm run build</code> in <code>${repoRoot}</code> to compile <code>packages/mcp-app/dist/index.html</code>.</p>
+    <p>Run <code>npm run build &amp;&amp; npm run bundle</code> to generate <code>bundle/workbench.html</code>.</p>
   </body>
 </html>`;
 }

@@ -247,10 +247,13 @@ export class WdaManager {
     // For physical iOS devices, forward localhost:<port> -> device:8100 via pymobiledevice3 or iproxy
     let forwardProc: ChildProcess | undefined;
     if (device.kind === "physical") {
-      const pmd3Bin = this.sidecarRoot
-        ? path.join(this.sidecarRoot, ".venv", "bin", "pymobiledevice3")
-        : undefined;
-      if (pmd3Bin && fs.existsSync(pmd3Bin)) {
+      const pmd3Candidates = [
+        path.join(this.dataDir, "ios-sidecar-venv", "bin", "pymobiledevice3"),
+        this.sidecarRoot ? path.join(this.sidecarRoot, ".venv", "bin", "pymobiledevice3") : undefined,
+        resolveExecutable("pymobiledevice3", env),
+      ].filter((p): p is string => Boolean(p));
+      const pmd3Bin = pmd3Candidates.find((p) => fs.existsSync(p));
+      if (pmd3Bin) {
         forwardProc = spawn(
           pmd3Bin,
           ["usbmux", "forward", String(port), "8100", "--serial", device.udid ?? device.id],

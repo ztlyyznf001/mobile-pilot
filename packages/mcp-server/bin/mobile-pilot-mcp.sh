@@ -54,5 +54,6 @@ if [ -z "$NODE_BIN" ]; then
   exit 1
 fi
 
+export MOBILE_PILOT_PLUGIN_ROOT="$REPO_ROOT"
 export MOBILE_PILOT_REPO_ROOT="$REPO_ROOT"
 exec "$NODE_BIN" "$SERVER_PKG_DIR/dist/index.js" "$@"

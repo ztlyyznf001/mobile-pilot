@@ -1,8 +1,14 @@
 {
   "name": "mobile-pilot",
-  "version": "0.4.0",
+  "version": "0.6.0",
   "private": true,
-  "description": "All-in-one iOS & Android real-device debugging and development MCP server & Antigravity plugin",
+  "description": "All-in-one iOS & Android real-device debugging, development, and Agent-first automated testing MCP server & Antigravity plugin",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ztlyyznf001/mobile-pilot.git"
+  },
+  "homepage": "https://github.com/ztlyyznf001/mobile-pilot#readme",
   "workspaces": [
     "packages/shared",
     "packages/mcp-server",
@@ -10,6 +16,9 @@
   ],
   "scripts": {
     "build": "npm run build --workspace=@mobile-pilot/shared && npm run build --workspace=@mobile-pilot/mcp-server && npm run build --workspace=@mobile-pilot/mcp-app",
+    "bundle": "node scripts/bundle.mjs",
+    "validate": "node scripts/validate-plugin.mjs",
+    "pack:release": "bash scripts/pack-release.sh",
     "typecheck": "npm run typecheck --workspace=@mobile-pilot/shared && npm run typecheck --workspace=@mobile-pilot/mcp-server && npm run typecheck --workspace=@mobile-pilot/mcp-app",
     "test": "npm run test --workspace=@mobile-pilot/mcp-server",
     "install:plugin": "bash scripts/install-antigravity.sh",

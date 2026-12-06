@@ -4,19 +4,19 @@ import { parseAndroidCrashText, parseIosIpsReport } from "../src/services/crash-
 describe("parseIosIpsReport", () => {
   it("parses Apple IPS v2 JSON crash reports and tracks unsymbolicated app frames", () => {
     const header = JSON.stringify({
-      app_name: "MiniXI",
-      bundleID: "com.zhaotianli.minixi",
+      app_name: "DemoApp",
+      bundleID: "com.example.demoapp",
       timestamp: "2026-12-04 23:45:00 +0800",
     });
     const body = JSON.stringify({
-      procName: "MiniXI",
-      bundleInfo: { CFBundleIdentifier: "com.zhaotianli.minixi" },
+      procName: "DemoApp",
+      bundleInfo: { CFBundleIdentifier: "com.example.demoapp" },
       cpuType: "ARM-64",
       exception: { type: "EXC_BAD_ACCESS", signal: "SIGSEGV" },
       termination: { indicator: "Namespace SIGNAL, Code 11" },
       faultingThread: 0,
       usedImages: [
-        { name: "MiniXI", uuid: "AAAA-BBBB", base: 4294967296, arch: "arm64" },
+        { name: "DemoApp", uuid: "AAAA-BBBB", base: 4294967296, arch: "arm64" },
         { name: "UIKitCore", uuid: "CCCC-DDDD", base: 6442450944, arch: "arm64" },
       ],
       threads: [
@@ -30,14 +30,14 @@ describe("parseIosIpsReport", () => {
       ],
     });
 
-    const parsed = parseIosIpsReport(`${header}\n${body}`, "/tmp/MiniXI-2026.ips");
-    expect(parsed.summary.process).toBe("MiniXI");
-    expect(parsed.summary.bundleId).toBe("com.zhaotianli.minixi");
+    const parsed = parseIosIpsReport(`${header}\n${body}`, "/tmp/DemoApp-2026.ips");
+    expect(parsed.summary.process).toBe("DemoApp");
+    expect(parsed.summary.bundleId).toBe("com.example.demoapp");
     expect(parsed.summary.exceptionType).toBe("EXC_BAD_ACCESS");
     expect(parsed.summary.frames.length).toBe(2);
     expect(parsed.summary.frames[0]?.isAppFrame).toBe(true);
     expect(parsed.unsymbolicatedAddresses).toEqual([{ frameIdx: 0, address: "0x100001000" }]);
-    expect(parsed.appImage?.name).toBe("MiniXI");
+    expect(parsed.appImage?.name).toBe("DemoApp");
   });
 });
 

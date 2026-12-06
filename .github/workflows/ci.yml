@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build all packages
+        run: npm run build
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build self-contained plugin bundle
+        run: npm run bundle
+
+      - name: Validate Antigravity plugin manifest & assets (strict)
+        run: npm run validate
+
+      - name: Run Node/Vitest suite
+        run: npm test
+
+      - name: Run Python iOS sidecar unit tests
+        env:
+          PYTHONPATH: packages/ios-sidecar
+        run: python3 -m unittest discover -s packages/ios-sidecar/tests -v
+
+      - name: Pack release archive & verify zero-node_modules execution
+        run: |
+          npm run pack:release
+          TMP_TEST="$(mktemp -d)"
+          tar -xzf dist-release/mobile-pilot-v*.tar.gz -C "$TMP_TEST"
+          node scripts/validate-plugin.mjs "$TMP_TEST/mobile-pilot"
+          rm -rf "$TMP_TEST"

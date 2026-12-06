@@ -45,19 +45,25 @@ function parseDataDir(argv: string[]): string {
   );
 }
 
-function resolveRepoRoot(): string {
+function resolvePluginRoot(): string {
+  if (process.env.MOBILE_PILOT_PLUGIN_ROOT) {
+    return process.env.MOBILE_PILOT_PLUGIN_ROOT;
+  }
   if (process.env.MOBILE_PILOT_REPO_ROOT) {
     return process.env.MOBILE_PILOT_REPO_ROOT;
   }
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  if (path.basename(__dirname) === "bundle") {
+    return path.resolve(__dirname, "..");
+  }
   return path.resolve(__dirname, "..", "..", "..");
 }
 
 async function main(): Promise<void> {
   const dataDir = ensureDir(parseDataDir(process.argv.slice(2)));
-  const repoRoot = resolveRepoRoot();
+  const pluginRoot = resolvePluginRoot();
 
-  const sidecar = new IosSidecarClient(repoRoot);
+  const sidecar = new IosSidecarClient(pluginRoot, dataDir);
   const wda = new WdaManager(dataDir, sidecar.sidecarRoot);
   const iosDriver = new IosDriver(sidecar);
   const androidDriver = new AndroidDriver();
@@ -119,7 +125,7 @@ async function main(): Promise<void> {
   });
 
   registerWorkbenchApp(server, {
-    repoRoot,
+    repoRoot: pluginRoot,
     dataDir,
     registry,
     logHub,

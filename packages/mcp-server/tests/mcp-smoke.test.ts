@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
-const LAUNCHER = path.join(REPO_ROOT, "packages", "mcp-server", "bin", "mobile-pilot-mcp.sh");
+const LAUNCHER = path.join(REPO_ROOT, "bin", "mobile-pilot-mcp.sh");
 
 describe("mobile-pilot MCP stdio end-to-end smoke test", () => {
   it("lists all Phase 1-4 tools, serves ui:// workbench HTML, and executes open_workbench with {}", async () => {

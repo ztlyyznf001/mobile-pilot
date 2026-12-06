@@ -226,10 +226,12 @@ body,
 
 .mp-canvas-img {
   display: block;
-  max-height: 440px;
+  max-height: 460px;
   max-width: 100%;
   width: auto;
   height: auto;
+  pointer-events: none;
+  -webkit-user-drag: none;
 }
 
 .mp-canvas-svg {
@@ -237,6 +239,86 @@ body,
   inset: 0;
   width: 100%;
   height: 100%;
+  touch-action: none;
+}
+
+.mp-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(248, 81, 73, 0.16);
+  color: #ff7b72;
+  border: 1px solid rgba(248, 81, 73, 0.35);
+}
+
+.mp-live-pill.paused {
+  background: var(--color-background-tertiary, rgba(110, 118, 129, 0.2));
+  color: var(--color-text-secondary, #8b949e);
+  border-color: var(--color-border-primary, rgba(255, 255, 255, 0.14));
+}
+
+.mp-live-pill.fast {
+  background: rgba(63, 185, 80, 0.16);
+  color: #3fb950;
+  border-color: rgba(63, 185, 80, 0.38);
+}
+
+.mp-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: mp-pulse 1.4s ease-in-out infinite;
+}
+
+.mp-live-pill.paused .mp-live-dot {
+  animation: none;
+  opacity: 0.45;
+}
+
+.mp-hud-ticker {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: rgba(13, 17, 23, 0.84);
+  backdrop-filter: blur(6px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #f0f6fc;
+  font-size: 11px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  pointer-events: none;
+  text-align: left;
+}
+
+.mp-hud-ticker.agent {
+  border-color: rgba(249, 115, 22, 0.6);
+}
+
+.mp-ripple {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: mp-ripple-out 1.1s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes mp-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.8); }
+}
+
+@keyframes mp-ripple-out {
+  0% { opacity: 0.95; transform: scale(0.35); }
+  100% { opacity: 0; transform: scale(2.4); }
 }
 
 .mp-mono {

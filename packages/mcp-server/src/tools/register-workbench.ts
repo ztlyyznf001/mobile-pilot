@@ -8,8 +8,10 @@ import { evaluateGuardrail } from "../core/guardrails.js";
 import type { LogHub } from "../core/log-hub.js";
 import { detectMobileProject } from "../core/project-detector.js";
 import type { DeviceRegistry } from "../drivers/device-registry.js";
+import type { WdaManager } from "../drivers/ios/wda-manager.js";
 import type { CrashInspector } from "../services/crash-inspector.js";
 import type { DeviceEnvService } from "../services/device-env.js";
+import type { LiveScreenService } from "../services/live-screen.js";
 import type { SandboxInspector } from "../services/sandbox-inspector.js";
 import type { SomAnnotator } from "../services/som-annotator.js";
 import type { UiAutomationService } from "../services/ui-automation.js";
@@ -36,6 +38,8 @@ export interface WorkbenchContext {
   sandboxInspector: SandboxInspector;
   webView: WebViewService;
   deviceEnv?: DeviceEnvService;
+  liveScreen: LiveScreenService;
+  wda?: WdaManager;
 }
 
 const APP_ONLY_META = {
@@ -284,7 +288,38 @@ export function registerWorkbenchApp(server: McpServer, ctx: WorkbenchContext): 
     },
   );
 
-  // 6. App-Only: incremental log polling
+  // 6. App-Only: ultra-fast live streaming frame + real-time agent/user action feed
+  server.registerTool(
+    "app_live_frame",
+    {
+      title: "Live Device Screen Frame",
+      description:
+        "Internal app-only tool powering real-time live mirroring (WDA 15 FPS MJPEG / simctl / adb screencap) with delta-hash skipping and Agent/User action overlay events.",
+      inputSchema: {
+        deviceId: z.string(),
+        action: z.enum(["poll", "stop"]).default("poll"),
+        sinceSeq: z.number().int().nonnegative().optional(),
+        sinceActionSeq: z.number().int().nonnegative().optional(),
+        maxDimension: z.number().int().min(320).max(1080).default(640),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ deviceId, action, sinceSeq, sinceActionSeq, maxDimension }) => {
+      if (action === "stop") {
+        ctx.liveScreen.stop(deviceId);
+        return appJsonResult({ ok: true, deviceId, stopped: true });
+      }
+      const device = await ctx.registry.resolveDevice({ deviceId });
+      const live = await ctx.liveScreen.getLiveFrame(device, {
+        sinceSeq,
+        sinceActionSeq,
+        maxDimension,
+      });
+      return appJsonResult(live as unknown as Record<string, unknown>);
+    },
+  );
+
+  // 7. App-Only: incremental log polling
   server.registerTool(
     "app_log_poll",
     {
@@ -326,6 +361,7 @@ export function registerWorkbenchApp(server: McpServer, ctx: WorkbenchContext): 
       inputSchema: {
         kind: z.enum([
           "tap",
+          "long_press",
           "swipe",
           "type_text",
           "press_key",
@@ -341,12 +377,16 @@ export function registerWorkbenchApp(server: McpServer, ctx: WorkbenchContext): 
           "sandbox_sqlite",
           "appearance_dark",
           "appearance_light",
+          "ios_wda_bootstrap",
         ]),
         deviceId: z.string(),
         bundleId: z.string().optional(),
         workspaceRoot: z.string().optional(),
         x: z.number().optional(),
         y: z.number().optional(),
+        endX: z.number().optional(),
+        endY: z.number().optional(),
+        durationMs: z.number().optional(),
         direction: z.enum(["up", "down", "left", "right"]).optional(),
         inputText: z.string().optional(),
         key: z.string().optional(),
@@ -377,26 +417,63 @@ export function registerWorkbenchApp(server: McpServer, ctx: WorkbenchContext): 
         switch (p.kind) {
           case "tap":
             return appJsonResult(
-              (await ctx.ui.act(device, { action: "tap", x: p.x, y: p.y })) as unknown as Record<string, unknown>,
+              (await ctx.ui.act(device, { action: "tap", x: p.x, y: p.y, actor: "user" })) as unknown as Record<
+                string,
+                unknown
+              >,
+            );
+          case "long_press":
+            return appJsonResult(
+              (await ctx.ui.act(device, {
+                action: "long_press",
+                x: p.x,
+                y: p.y,
+                durationMs: p.durationMs ?? 700,
+                actor: "user",
+              })) as unknown as Record<string, unknown>,
             );
           case "swipe":
             return appJsonResult(
-              (await ctx.ui.act(device, { action: "swipe", direction: p.direction ?? "up" })) as unknown as Record<string, unknown>,
+              (await ctx.ui.act(device, {
+                action: "swipe",
+                x: p.x,
+                y: p.y,
+                endX: p.endX,
+                endY: p.endY,
+                durationMs: p.durationMs ?? 280,
+                direction: p.direction ?? "up",
+                actor: "user",
+              })) as unknown as Record<string, unknown>,
             );
           case "type_text":
             return appJsonResult(
-              (await ctx.ui.act(device, { action: "type_text", inputText: p.inputText })) as unknown as Record<string, unknown>,
+              (await ctx.ui.act(device, {
+                action: "type_text",
+                inputText: p.inputText,
+                actor: "user",
+              })) as unknown as Record<string, unknown>,
             );
           case "press_key":
             return appJsonResult(
-              (await ctx.ui.act(device, { action: "press_key", key: p.key })) as unknown as Record<string, unknown>,
+              (await ctx.ui.act(device, {
+                action: "press_key",
+                key: p.key,
+                actor: "user",
+              })) as unknown as Record<string, unknown>,
             );
-          case "deeplink":
+          case "deeplink": {
+            ctx.liveScreen.recordAction({
+              deviceId: device.id,
+              actor: "user",
+              action: "deeplink",
+              label: p.url ?? "",
+            });
             return appJsonResult(
               (await ctx.registry
                 .getDriver(device.platform)
                 .openDeeplink(device, p.url ?? "", bundleId)) as unknown as Record<string, unknown>,
             );
+          }
           case "restart":
           case "stop": {
             if (!bundleId) return appJsonResult({ success: false, message: "Configure bundleId or workspaceRoot first." });
@@ -465,14 +542,35 @@ export function registerWorkbenchApp(server: McpServer, ctx: WorkbenchContext): 
               })) as unknown as Record<string, unknown>,
             );
           case "appearance_dark":
-          case "appearance_light":
+          case "appearance_light": {
             if (!ctx.deviceEnv) return appJsonResult({ success: false, message: "DeviceEnvService unavailable" });
+            const mode = p.kind === "appearance_dark" ? "dark" : "light";
+            ctx.liveScreen.recordAction({
+              deviceId: device.id,
+              actor: "user",
+              action: "env",
+              label: `appearance ${mode}`,
+            });
             return appJsonResult(
               (await ctx.deviceEnv.apply(device, {
                 action: "appearance",
-                mode: p.kind === "appearance_dark" ? "dark" : "light",
+                mode,
               })) as unknown as Record<string, unknown>,
             );
+          }
+          case "ios_wda_bootstrap": {
+            if (!ctx.wda || device.platform !== "ios") {
+              return appJsonResult({ success: false, message: "WDA bootstrap is only available on iOS devices." });
+            }
+            const res = await ctx.wda.bootstrap(device);
+            ctx.liveScreen.recordAction({
+              deviceId: device.id,
+              actor: "user",
+              action: "wda",
+              label: res.ready ? "WDA 15 FPS active" : "WDA start failed",
+            });
+            return appJsonResult({ success: res.ready, ...res });
+          }
         }
       } catch (err) {
         return appJsonResult({

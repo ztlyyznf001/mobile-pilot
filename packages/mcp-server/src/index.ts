@@ -15,6 +15,7 @@ import { WdaManager } from "./drivers/ios/wda-manager.js";
 import { CrashInspector } from "./services/crash-inspector.js";
 import { DeviceEnvService } from "./services/device-env.js";
 import { FlowRunner } from "./services/flow-runner.js";
+import { LiveScreenService } from "./services/live-screen.js";
 import { NetMockProxyService } from "./services/net-mock-proxy.js";
 import { SandboxInspector } from "./services/sandbox-inspector.js";
 import { SomAnnotator } from "./services/som-annotator.js";
@@ -72,7 +73,8 @@ async function main(): Promise<void> {
   const logHub = new LogHub(sidecar);
   const som = new SomAnnotator(dataDir);
   som.prewarm();
-  const ui = new UiAutomationService(registry, wda, androidUi, som, dataDir, logHub);
+  const liveScreen = new LiveScreenService(wda, sidecar, som, dataDir);
+  const ui = new UiAutomationService(registry, wda, androidUi, som, dataDir, logHub, liveScreen);
   const crashInspector = new CrashInspector(sidecar, logHub, dataDir);
   const sandboxInspector = new SandboxInspector(dataDir);
   const androidWebView = new AndroidWebViewDriver(logHub);
@@ -93,6 +95,7 @@ async function main(): Promise<void> {
     sidecar,
     wda,
     som,
+    liveScreen,
     dataDir,
   });
 
@@ -124,6 +127,7 @@ async function main(): Promise<void> {
     registry,
     deviceEnv,
     netProxy,
+    liveScreen,
   });
 
   registerWorkbenchApp(server, {
@@ -137,9 +141,12 @@ async function main(): Promise<void> {
     sandboxInspector,
     webView,
     deviceEnv,
+    liveScreen,
+    wda,
   });
 
   const cleanup = async (): Promise<void> => {
+    liveScreen.dispose();
     await netProxy.stop().catch(() => {});
     androidWebView.dispose();
     await logHub.dispose().catch(() => {});
@@ -155,6 +162,7 @@ async function main(): Promise<void> {
     void cleanup().finally(() => process.exit(0));
   });
   process.on("exit", () => {
+    liveScreen.dispose();
     androidWebView.dispose();
     som.dispose();
     wda.dispose();

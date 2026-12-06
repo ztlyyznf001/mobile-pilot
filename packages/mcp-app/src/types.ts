@@ -64,6 +64,36 @@ export interface ScreenFrameData {
   capturedAt: string;
 }
 
+export interface LiveActionItem {
+  seq: number;
+  deviceId: string;
+  actor: "agent" | "user";
+  action: string;
+  label?: string;
+  x?: number;
+  y?: number;
+  endX?: number;
+  endY?: number;
+  timestamp: number;
+}
+
+export interface LiveFrameData {
+  ok: boolean;
+  deviceId: string;
+  unchanged: boolean;
+  seq: number;
+  backend: string;
+  fps: number;
+  wdaActive: boolean;
+  coordWidth: number;
+  coordHeight: number;
+  imageDataUrl?: string;
+  capturedAt?: string;
+  recentActions: LiveActionItem[];
+  lastActionSeq: number;
+  error?: string;
+}
+
 export interface LogEntryItem {
   id: number;
   timestamp: string;

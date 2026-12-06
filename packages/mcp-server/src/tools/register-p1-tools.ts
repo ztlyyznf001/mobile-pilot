@@ -4,12 +4,14 @@ import { z } from "zod";
 import { detectMobileProject } from "../core/project-detector.js";
 import type { DeviceRegistry } from "../drivers/device-registry.js";
 import type { DeviceEnvService } from "../services/device-env.js";
+import type { LiveScreenService } from "../services/live-screen.js";
 import type { NetMockProxyService } from "../services/net-mock-proxy.js";
 
 export interface P1ToolContext {
   registry: DeviceRegistry;
   deviceEnv: DeviceEnvService;
   netProxy: NetMockProxyService;
+  liveScreen?: LiveScreenService;
 }
 
 function jsonText(data: unknown): { content: Array<{ type: "text"; text: string }> } {
@@ -88,6 +90,14 @@ export function registerP1Tools(server: McpServer, ctx: P1ToolContext): void {
               : proj.android?.defaultApplicationId;
         }
         const res = await ctx.deviceEnv.apply(device, { ...params, bundleId });
+        if (res.success) {
+          ctx.liveScreen?.recordAction({
+            deviceId: device.id,
+            actor: "agent",
+            action: `env_${params.action}`,
+            label: params.mode ?? params.title ?? params.contentSizeCategory ?? params.action,
+          });
+        }
         return jsonText(res);
       } catch (err) {
         return errorResult(`device_env failed: ${err instanceof Error ? err.message : String(err)}`);

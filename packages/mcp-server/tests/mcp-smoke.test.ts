@@ -29,6 +29,7 @@ describe("mobile-pilot MCP stdio end-to-end smoke test", () => {
         "app_deeplink",
         "app_install",
         "app_lifecycle",
+        "app_live_frame",
         "app_log_poll",
         "app_prepare_test",
         "app_save_prefs",

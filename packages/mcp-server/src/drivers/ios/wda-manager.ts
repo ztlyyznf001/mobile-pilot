@@ -14,10 +14,12 @@ export interface WdaConfig {
 interface ManagedWdaProcess {
   deviceId: string;
   port: number;
+  mjpegPort: number;
   baseUrl: string;
   sessionId?: string;
   runnerProc?: ChildProcess;
   forwardProc?: ChildProcess;
+  mjpegForwardProc?: ChildProcess;
 }
 
 export class WdaManager {
@@ -138,6 +140,32 @@ export class WdaManager {
     return `http://127.0.0.1:${port}`;
   }
 
+  getMjpegPort(device: MobileDevice): number {
+    const existing = this.sessions.get(device.id);
+    if (existing?.mjpegPort) return existing.mjpegPort;
+    return Number(process.env.MOBILE_PILOT_WDA_MJPEG_PORT || 9100);
+  }
+
+  async configureMjpegStream(
+    device: MobileDevice,
+    options: { framerate?: number; scalingFactor?: number; quality?: number } = {},
+  ): Promise<void> {
+    const sid = await this.ensureSessionId(device);
+    await this.request(
+      device,
+      "POST",
+      `/session/${sid}/appium/settings`,
+      {
+        settings: {
+          mjpegServerFramerate: options.framerate ?? 15,
+          mjpegScalingFactor: options.scalingFactor ?? 50,
+          mjpegServerScreenshotQuality: options.quality ?? 55,
+        },
+      },
+      5_000,
+    );
+  }
+
   invalidateStatus(deviceId?: string): void {
     if (deviceId) {
       this.statusCache.delete(deviceId);
@@ -215,6 +243,7 @@ export class WdaManager {
     }
 
     const port = overrides?.port ?? cfg.defaultPort ?? 8100;
+    const mjpegPort = Number(process.env.MOBILE_PILOT_WDA_MJPEG_PORT || 9100);
     const baseUrl = `http://127.0.0.1:${port}`;
     const env = buildEnrichedEnv();
     const derivedPath = ensureDir(
@@ -268,18 +297,19 @@ export class WdaManager {
       }
     }
 
-    // Launch WDA runner in background
+    // Launch WDA runner in background with MJPEG live stream port enabled
     const runner = spawn(
       resolveExecutable("xcodebuild", env) ?? "xcodebuild",
       [...commonArgs, "test-without-building"],
       {
-        env: { ...env, USE_PORT: String(port) },
+        env: { ...env, USE_PORT: String(port), MJPEG_SERVER_PORT: String(mjpegPort) },
         stdio: "ignore",
       },
     );
 
-    // For physical iOS devices, forward localhost:<port> -> device:8100 via pymobiledevice3 or iproxy
+    // For physical iOS devices, forward both WDA HTTP (8100) and MJPEG stream (9100) over USB
     let forwardProc: ChildProcess | undefined;
+    let mjpegForwardProc: ChildProcess | undefined;
     if (device.kind === "physical") {
       const pmd3Candidates = [
         path.join(this.dataDir, "ios-sidecar-venv", "bin", "pymobiledevice3"),
@@ -293,10 +323,19 @@ export class WdaManager {
           ["usbmux", "forward", String(port), "8100", "--serial", device.udid ?? device.id],
           { env, stdio: "ignore" },
         );
+        mjpegForwardProc = spawn(
+          pmd3Bin,
+          ["usbmux", "forward", String(mjpegPort), String(mjpegPort), "--serial", device.udid ?? device.id],
+          { env, stdio: "ignore" },
+        );
       } else {
         const iproxy = resolveExecutable("iproxy", env);
         if (iproxy) {
           forwardProc = spawn(iproxy, [`${port}:8100`, "-u", device.udid ?? device.id], {
+            env,
+            stdio: "ignore",
+          });
+          mjpegForwardProc = spawn(iproxy, [`${mjpegPort}:${mjpegPort}`, "-u", device.udid ?? device.id], {
             env,
             stdio: "ignore",
           });
@@ -307,9 +346,11 @@ export class WdaManager {
     this.sessions.set(device.id, {
       deviceId: device.id,
       port,
+      mjpegPort,
       baseUrl,
       runnerProc: runner,
       forwardProc,
+      mjpegForwardProc,
     });
 
     // Wait up to 20s for /status ready
@@ -373,10 +414,12 @@ export class WdaManager {
         this.sessions.set(device.id, {
           deviceId: device.id,
           port: existing?.port ?? 8100,
+          mjpegPort: existing?.mjpegPort ?? this.getMjpegPort(device),
           baseUrl,
           sessionId: sJson.sessionId,
           runnerProc: existing?.runnerProc,
           forwardProc: existing?.forwardProc,
+          mjpegForwardProc: existing?.mjpegForwardProc,
         });
         return sJson.sessionId;
       }
@@ -395,10 +438,12 @@ export class WdaManager {
     this.sessions.set(device.id, {
       deviceId: device.id,
       port: existing?.port ?? 8100,
+      mjpegPort: existing?.mjpegPort ?? this.getMjpegPort(device),
       baseUrl,
       sessionId,
       runnerProc: existing?.runnerProc,
       forwardProc: existing?.forwardProc,
+      mjpegForwardProc: existing?.mjpegForwardProc,
     });
     return sessionId;
   }
@@ -562,6 +607,7 @@ export class WdaManager {
     for (const s of this.sessions.values()) {
       if (s.runnerProc && !s.runnerProc.killed) s.runnerProc.kill("SIGTERM");
       if (s.forwardProc && !s.forwardProc.killed) s.forwardProc.kill("SIGTERM");
+      if (s.mjpegForwardProc && !s.mjpegForwardProc.killed) s.mjpegForwardProc.kill("SIGTERM");
     }
     this.sessions.clear();
   }

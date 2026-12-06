@@ -16,6 +16,7 @@ import type { DeviceRegistry } from "../drivers/device-registry.js";
 import type { IosSidecarClient } from "../drivers/ios/sidecar-client.js";
 import type { WdaManager } from "../drivers/ios/wda-manager.js";
 import { buildAndroidApp, buildIosApp } from "../services/builder.js";
+import type { LiveScreenService } from "../services/live-screen.js";
 import type { SomAnnotator } from "../services/som-annotator.js";
 
 export interface ToolContext {
@@ -24,6 +25,7 @@ export interface ToolContext {
   sidecar: IosSidecarClient;
   wda: WdaManager;
   som?: SomAnnotator;
+  liveScreen?: LiveScreenService;
   dataDir: string;
 }
 
@@ -460,6 +462,15 @@ export function registerPhase1Tools(server: McpServer, ctx: ToolContext): void {
           env,
         });
 
+        if (result.success) {
+          ctx.liveScreen?.recordAction({
+            deviceId: device.id,
+            actor: "agent",
+            action: `app_${action}`,
+            label: targetBundle,
+          });
+        }
+
         // Automatically start background log collector scoped to the launched app when possible
         if (result.success && (action === "launch" || action === "restart")) {
           const shortProc = targetBundle.split(".").at(-1);
@@ -505,6 +516,14 @@ export function registerPhase1Tools(server: McpServer, ctx: ToolContext): void {
 
         const driver = ctx.registry.getDriver(device.platform);
         const result = await driver.openDeeplink(device, url, targetBundle);
+        if (result.success) {
+          ctx.liveScreen?.recordAction({
+            deviceId: device.id,
+            actor: "agent",
+            action: "deeplink",
+            label: url,
+          });
+        }
         return jsonText(result);
       } catch (err) {
         return errorResult(`app_deeplink failed: ${err instanceof Error ? err.message : String(err)}`);

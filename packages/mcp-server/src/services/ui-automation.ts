@@ -18,6 +18,7 @@ import type { AndroidUiDriver } from "../drivers/android/android-ui.js";
 import type { DeviceRegistry } from "../drivers/device-registry.js";
 import type { WdaManager } from "../drivers/ios/wda-manager.js";
 import type { CrashInspector } from "./crash-inspector.js";
+import type { LiveScreenService } from "./live-screen.js";
 import type { SomAnnotator } from "./som-annotator.js";
 import { computeUiFingerprint, detectLoadingSpinners, diffUiSnapshots } from "./ui-diff.js";
 import {
@@ -57,6 +58,8 @@ export interface UiActParams {
   /** Return before/after UI diff + new error/warn logs emitted during this action */
   returnDiff?: boolean;
   settleTimeoutMs?: number;
+  /** Origin of this action for live sidebar visual overlay ("agent" by default, "user" from Workbench) */
+  actor?: "agent" | "user";
 }
 
 export interface UiActEnhancedResult extends UiActResult {
@@ -81,6 +84,7 @@ export class UiAutomationService {
     private readonly som: SomAnnotator,
     private readonly dataDir: string,
     private readonly logHub?: LogHub,
+    private readonly liveScreen?: LiveScreenService,
   ) {}
 
   async snapshot(
@@ -197,6 +201,7 @@ export class UiAutomationService {
       screenHeight,
       elements,
     });
+    this.liveScreen?.updateCoordSize(device.id, screenWidth, screenHeight);
 
     let annotatedScreenshotPath: string | undefined;
     let inlineImage: { base64: string; mimeType: string } | undefined;
@@ -513,6 +518,7 @@ export class UiAutomationService {
     }
 
     const backend = isIos ? "ios-wda" : "android-adb";
+    const actor = params.actor ?? "agent";
 
     if (params.action === "scroll_until") {
       if (!params.text && !params.identifier) {
@@ -558,6 +564,14 @@ export class UiAutomationService {
 
     if (params.action === "tap" || params.action === "double_tap" || params.action === "long_press") {
       const target = await this.resolvePoint(device, params);
+      this.liveScreen?.recordAction({
+        deviceId: device.id,
+        actor,
+        action: params.action,
+        label: target.label,
+        x: Math.round(target.x),
+        y: Math.round(target.y),
+      });
       if (params.action === "tap") {
         if (isIos) await this.wda.tap(device, target.x, target.y);
         else await this.androidUi.tap(device, target.x, target.y);
@@ -583,6 +597,16 @@ export class UiAutomationService {
     if (params.action === "swipe") {
       const coords = this.computeSwipeCoords(device, params);
       const dur = params.durationMs ?? 350;
+      this.liveScreen?.recordAction({
+        deviceId: device.id,
+        actor,
+        action: "swipe",
+        label: `swipe ${params.direction ?? "custom"}`,
+        x: Math.round(coords.x1),
+        y: Math.round(coords.y1),
+        endX: Math.round(coords.x2),
+        endY: Math.round(coords.y2),
+      });
       if (isIos) await this.wda.swipe(device, coords.x1, coords.y1, coords.x2, coords.y2, dur);
       else await this.androidUi.swipe(device, coords.x1, coords.y1, coords.x2, coords.y2, dur);
       return {
@@ -599,6 +623,8 @@ export class UiAutomationService {
       if (!params.inputText) throw new Error("type_text requires 'inputText'.");
       // Optionally tap target field first if specified
       let targetLabel: string | undefined;
+      let tapX: number | undefined;
+      let tapY: number | undefined;
       if (
         params.targetId !== undefined ||
         params.text ||
@@ -607,10 +633,20 @@ export class UiAutomationService {
       ) {
         const pt = await this.resolvePoint(device, params);
         targetLabel = pt.label;
+        tapX = Math.round(pt.x);
+        tapY = Math.round(pt.y);
         if (isIos) await this.wda.tap(device, pt.x, pt.y);
         else await this.androidUi.tap(device, pt.x, pt.y);
         await new Promise((r) => setTimeout(r, 250));
       }
+      this.liveScreen?.recordAction({
+        deviceId: device.id,
+        actor,
+        action: "type_text",
+        label: `"${params.inputText.slice(0, 32)}"`,
+        x: tapX,
+        y: tapY,
+      });
       let usedBackend = backend;
       if (isIos) {
         await this.wda.typeText(device, params.inputText);
@@ -631,6 +667,12 @@ export class UiAutomationService {
 
     if (params.action === "press_key") {
       if (!params.key) throw new Error("press_key requires 'key' (e.g. back, home, enter, backspace).");
+      this.liveScreen?.recordAction({
+        deviceId: device.id,
+        actor,
+        action: "press_key",
+        label: params.key,
+      });
       if (isIos) await this.wda.pressKey(device, params.key);
       else await this.androidUi.pressKey(device, params.key);
       return {

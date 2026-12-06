@@ -613,9 +613,13 @@ export class LiveScreenService {
     const encH = Math.max(256, Math.round((phys.height * scale) / 16) * 16);
     const bitrate = stream.quality === "hd" ? "4000000" : "2200000";
 
-    // Grab one instant screencap on cold start so static screens paint right away before first animation
+    // Grab one initial screencap BEFORE spawning screenrecord so there is zero frame-overwrite race
     if (!stream.latest) {
-      void this.captureSingleFrame(stream).catch(() => {});
+      await this.captureSingleFrame(stream).catch(() => {});
+      if (!stream.running) {
+        if (!decoderSpawn.proc.killed) decoderSpawn.proc.kill("SIGTERM");
+        return false;
+      }
     }
 
     return new Promise<boolean>((resolve) => {
@@ -689,7 +693,7 @@ export class LiveScreenService {
         if (!sawH264Bytes) {
           finish(false);
         }
-      }, 3_000);
+      }, 8_000);
 
       const onClose = () => {
         clearTimeout(startupGuard);

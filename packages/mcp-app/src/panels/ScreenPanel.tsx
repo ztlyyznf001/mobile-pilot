@@ -43,6 +43,65 @@ const BACKEND_LABEL: Record<string, string> = {
   "adb-screencap-png": "ADB PNG",
 };
 
+function dataUrlToBlob(dataUrl: string): Blob | null {
+  const comma = dataUrl.indexOf(",");
+  if (comma < 0) return null;
+  const header = dataUrl.slice(0, comma);
+  const mimeMatch = header.match(/data:([^;]+)/);
+  const mime = mimeMatch?.[1] ?? "image/jpeg";
+  const binStr = atob(dataUrl.slice(comma + 1));
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) {
+    bytes[i] = binStr.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
+
+function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  if (a.length === 0) return b;
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+function extractJpegsFromChunk(
+  carry: Uint8Array,
+  chunk: Uint8Array,
+): { frames: Uint8Array[]; remainder: Uint8Array } {
+  const buf = concatBytes(carry, chunk);
+  const frames: Uint8Array[] = [];
+  let offset = 0;
+
+  while (offset < buf.length - 1) {
+    let soi = -1;
+    for (let i = offset; i < buf.length - 1; i++) {
+      if (buf[i] === 0xff && buf[i + 1] === 0xd8) {
+        soi = i;
+        break;
+      }
+    }
+    if (soi === -1) return { frames, remainder: new Uint8Array(0) };
+
+    let eoi = -1;
+    for (let i = soi + 2; i < buf.length - 1; i++) {
+      if (buf[i] === 0xff && buf[i + 1] === 0xd9) {
+        eoi = i + 2;
+        break;
+      }
+    }
+    if (eoi === -1) {
+      const tail = buf.slice(soi);
+      return { frames, remainder: tail.length > 4 * 1024 * 1024 ? new Uint8Array(0) : tail };
+    }
+
+    frames.push(buf.slice(soi, eoi));
+    offset = eoi;
+  }
+
+  return { frames, remainder: new Uint8Array(0) };
+}
+
 export const ScreenPanel: React.FC<Props> = ({
   bridge,
   device,
@@ -59,8 +118,8 @@ export const ScreenPanel: React.FC<Props> = ({
   const [streamUrl, setStreamUrl] = useState<string>("");
   const [eventsUrl, setEventsUrl] = useState<string>("");
   const [sseFallback, setSseFallback] = useState<boolean>(false);
+  const [hasFrame, setHasFrame] = useState<boolean>(false);
 
-  const [liveImageUrl, setLiveImageUrl] = useState<string | undefined>(frame?.imageDataUrl);
   const [liveCoordW, setLiveCoordW] = useState<number>(
     frame?.coordWidth ?? (device.platform === "ios" ? 393 : 1080),
   );
@@ -82,9 +141,80 @@ export const ScreenPanel: React.FC<Props> = ({
   const [inputText, setInputText] = useState("");
   const [busy, setBusy] = useState(false);
 
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const decodingRef = useRef<boolean>(false);
+  const pendingBlobRef = useRef<Blob | null>(null);
+  const mountedRef = useRef<boolean>(true);
   const seqRef = useRef<number>(0);
   const actionSeqRef = useRef<number>(0);
   const localRippleSeqRef = useRef<number>(-1);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  /**
+   * Flicker-free offscreen GPU bitmap decode + atomic canvas draw inside requestAnimationFrame.
+   * Retains previous frame pixels continuously with zero DOM src swaps and zero React re-renders.
+   */
+  const enqueueBlob = useCallback((blob: Blob) => {
+    pendingBlobRef.current = blob;
+    if (decodingRef.current) return;
+
+    const drain = async () => {
+      decodingRef.current = true;
+      try {
+        while (pendingBlobRef.current && mountedRef.current) {
+          const next = pendingBlobRef.current;
+          pendingBlobRef.current = null;
+          try {
+            const bmp = await createImageBitmap(next);
+            if (!mountedRef.current) {
+              bmp.close();
+              return;
+            }
+            await new Promise<void>((resolve) => {
+              requestAnimationFrame(() => {
+                const canvas = canvasRef.current;
+                if (canvas) {
+                  // Only resize backing store when actual dimensions change, then draw immediately in the same tick
+                  if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+                    canvas.width = bmp.width;
+                    canvas.height = bmp.height;
+                  }
+                  const ctx = canvas.getContext("2d", { alpha: false });
+                  if (ctx) {
+                    ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+                  }
+                }
+                bmp.close();
+                resolve();
+              });
+            });
+            setHasFrame((prev) => (prev ? prev : true));
+          } catch {
+            // Skip malformed frame without touching currently displayed canvas pixels
+          }
+        }
+      } finally {
+        decodingRef.current = false;
+      }
+    };
+
+    void drain();
+  }, []);
+
+  const enqueueDataUrl = useCallback(
+    (dataUrl?: string) => {
+      if (!dataUrl) return;
+      const blob = dataUrlToBlob(dataUrl);
+      if (blob) enqueueBlob(blob);
+    },
+    [enqueueBlob],
+  );
 
   const pushActionVisual = useCallback((items: LiveActionItem[]) => {
     if (items.length === 0) return;
@@ -94,20 +224,21 @@ export const ScreenPanel: React.FC<Props> = ({
     setLatestAction(stamped[stamped.length - 1] ?? null);
   }, []);
 
-  // Sync element tree snapshot updates into live coordinates / image fallback
+  // Paint snapshot fallback frame if Pick Element ran before live stream
   useEffect(() => {
     if (!frame) return;
     if (frame.coordWidth) setLiveCoordW(frame.coordWidth);
     if (frame.coordHeight) setLiveCoordH(frame.coordHeight);
-    if (frame.imageDataUrl && !liveImageUrl) {
-      setLiveImageUrl(frame.imageDataUrl);
+    if (frame.imageDataUrl && !hasFrame) {
+      enqueueDataUrl(frame.imageDataUrl);
     }
-  }, [frame, liveImageUrl]);
+  }, [frame, hasFrame, enqueueDataUrl]);
 
   // Reset stream state when switching device or quality preset
   useEffect(() => {
     seqRef.current = 0;
     actionSeqRef.current = 0;
+    pendingBlobRef.current = null;
     setStreamUrl("");
     setEventsUrl("");
     setSseFallback(false);
@@ -133,11 +264,10 @@ export const ScreenPanel: React.FC<Props> = ({
     return () => window.clearInterval(timer);
   }, [ripples.length, latestAction]);
 
-  // Bootstrap stream & acquire Direct MJPEG / SSE URLs + first instant frame
+  // Step 1: Bootstrap stream, paint first instant frame on canvas, and obtain Direct MJPEG / SSE URLs
   useEffect(() => {
     if (!liveEnabled || !caps.canServerTools) return;
     let cancelled = false;
-    let probeFallbackTimer: number | undefined;
 
     const initStream = async () => {
       try {
@@ -156,7 +286,7 @@ export const ScreenPanel: React.FC<Props> = ({
 
         if (res.ok && res.imageDataUrl) {
           seqRef.current = res.seq;
-          setLiveImageUrl(res.imageDataUrl);
+          enqueueDataUrl(res.imageDataUrl);
           setLiveError("");
         } else if (res.error) {
           setLiveError(res.error);
@@ -169,10 +299,6 @@ export const ScreenPanel: React.FC<Props> = ({
         if (res.streamUrl) {
           setStreamUrl(res.streamUrl);
           setEventsUrl(res.eventsUrl ?? "");
-          // If direct localhost MJPEG image fails to connect within 1.8s (e.g., strict host CSP), switch to Turbo IPC
-          probeFallbackTimer = window.setTimeout(() => {
-            setTransport((prev) => (prev === "probing" ? "ipc" : prev));
-          }, 1800);
         } else {
           setTransport("ipc");
         }
@@ -188,23 +314,69 @@ export const ScreenPanel: React.FC<Props> = ({
 
     return () => {
       cancelled = true;
-      if (probeFallbackTimer !== undefined) window.clearTimeout(probeFallbackTimer);
       void bridge
         .callServerTool("app_live_frame", { deviceId: device.id, action: "stop" })
         .catch(() => {});
     };
-  }, [liveEnabled, caps.canServerTools, bridge, device.id, quality]);
+  }, [liveEnabled, caps.canServerTools, bridge, device.id, quality, enqueueDataUrl]);
 
-  // Direct Mode: SSE EventSource for 0ms Agent/User ripples + live FPS metadata
+  // Step 2A: Direct binary MJPEG fetch stream -> zero-copy Blob -> GPU Canvas (0 flicker, 0 base64!)
+  useEffect(() => {
+    if (!liveEnabled || !streamUrl || transport === "ipc") return;
+    const controller = new AbortController();
+    let cancelled = false;
+
+    const runDirectFetch = async () => {
+      try {
+        const resp = await fetch(streamUrl, {
+          signal: controller.signal,
+          cache: "no-store",
+        });
+        if (!resp.ok || !resp.body) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        if (cancelled) return;
+        setTransport("direct");
+
+        const reader = resp.body.getReader();
+        let carry: Uint8Array = new Uint8Array(0);
+
+        while (!cancelled) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.length === 0) continue;
+          const { frames, remainder } = extractJpegsFromChunk(carry, value);
+          carry = remainder;
+          // Paint only the newest frame in this chunk for minimal latency
+          const newest = frames[frames.length - 1];
+          if (newest && newest.length > 500) {
+            enqueueBlob(new Blob([newest.buffer as ArrayBuffer], { type: "image/jpeg" }));
+          }
+        }
+      } catch {
+        if (!cancelled) {
+          // Host CSP blocked http://127.0.0.1 or stream disconnected -> fall back cleanly to Turbo IPC
+          setTransport("ipc");
+        }
+      }
+    };
+
+    void runDirectFetch();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [liveEnabled, streamUrl, transport, enqueueBlob]);
+
+  // Step 2B: Direct Mode SSE EventSource for 0ms Agent/User ripples + live FPS metadata
   useEffect(() => {
     if (!liveEnabled || transport !== "direct" || !eventsUrl) return;
     let es: EventSource | null = null;
     try {
       es = new EventSource(eventsUrl);
       es.onopen = () => setSseFallback(false);
-      es.onerror = () => {
-        setSseFallback(true);
-      };
+      es.onerror = () => setSseFallback(true);
       es.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data) as
@@ -234,18 +406,18 @@ export const ScreenPanel: React.FC<Props> = ({
             }
           }
         } catch {
-          // ignore malformed SSE line
+          // ignore malformed SSE message
         }
       };
     } catch {
-      // ignore if EventSource unavailable
+      setSseFallback(true);
     }
     return () => {
       es?.close();
     };
   }, [liveEnabled, transport, eventsUrl, pushActionVisual]);
 
-  // If Direct MJPEG <img> works but SSE EventSource is blocked by host CSP, lightly long-poll actions/FPS only
+  // Step 2C: If Direct MJPEG works but SSE failed, lightly long-poll actions/FPS only
   useEffect(() => {
     if (!liveEnabled || transport !== "direct" || !sseFallback || !caps.canServerTools) return;
     let cancelled = false;
@@ -280,7 +452,7 @@ export const ScreenPanel: React.FC<Props> = ({
     };
   }, [liveEnabled, transport, sseFallback, caps.canServerTools, bridge, device.id, quality, pushActionVisual]);
 
-  // Turbo Long-Poll IPC Fallback: 0ms sleep + server-side waitForChangeMs wakeup (zero jitter!)
+  // Step 3: Turbo Long-Poll IPC Fallback (also paints straight to flicker-free GPU Canvas!)
   useEffect(() => {
     if (!liveEnabled || !caps.canServerTools || transport !== "ipc") return;
     let cancelled = false;
@@ -315,7 +487,7 @@ export const ScreenPanel: React.FC<Props> = ({
             setLiveError("");
             if (!res.unchanged && res.imageDataUrl) {
               seqRef.current = res.seq;
-              setLiveImageUrl(res.imageDataUrl);
+              enqueueDataUrl(res.imageDataUrl);
             }
           } else if (res.error) {
             setLiveError(res.error);
@@ -343,7 +515,7 @@ export const ScreenPanel: React.FC<Props> = ({
       cancelled = true;
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);
     };
-  }, [liveEnabled, caps.canServerTools, transport, bridge, device.id, quality, pushActionVisual]);
+  }, [liveEnabled, caps.canServerTools, transport, bridge, device.id, quality, enqueueDataUrl, pushActionVisual]);
 
   const handleSelectMode = useCallback(
     (nextMode: "interact" | "pick") => {
@@ -398,7 +570,6 @@ export const ScreenPanel: React.FC<Props> = ({
     const dist = Math.hypot(endPt.x - startX, endPt.y - startY);
     setDrag(null);
 
-    // 0ms optimistic visual touch feedback in sidebar
     const isSwipe = dist > 14;
     const isLong = !isSwipe && elapsed >= 550;
     pushActionVisual([
@@ -520,8 +691,6 @@ export const ScreenPanel: React.FC<Props> = ({
     onNotify(ok ? "Sent element details to Agent" : "Messaging unavailable on this view");
   };
 
-  const useDirectImg = liveEnabled && Boolean(streamUrl) && transport !== "ipc";
-  const displayImage = useDirectImg ? streamUrl : (liveImageUrl ?? frame?.imageDataUrl);
   const isFastStream =
     liveBackend === "wda-mjpeg" ||
     liveBackend === "wda-http" ||
@@ -590,164 +759,165 @@ export const ScreenPanel: React.FC<Props> = ({
         {frame?.currentScreen && <span className="mp-badge">{frame.currentScreen}</span>}
       </div>
 
-      {liveError && !displayImage ? (
+      {liveError && !hasFrame ? (
         <div className="mp-card mp-muted" style={{ fontSize: 11 }}>
           {liveError}
         </div>
       ) : null}
 
-      {/* Interactive Live Mirror Canvas */}
+      {/* Tear-Free, Flicker-Free GPU Canvas Mirror */}
       <div style={{ textAlign: "center" }}>
-        {displayImage ? (
-          <div className="mp-canvas-wrap">
-            <img
-              key={useDirectImg ? streamUrl : "ipc-frame"}
-              src={displayImage}
-              alt="Live device screen"
-              className="mp-canvas-img"
-              decoding="async"
-              onLoad={() => {
-                if (useDirectImg && transport === "probing") {
-                  setTransport("direct");
-                }
+        <div
+          className="mp-canvas-wrap"
+          style={{ aspectRatio: `${liveCoordW} / ${liveCoordH}`, height: 460 }}
+        >
+          <canvas
+            ref={canvasRef}
+            className="mp-canvas-img"
+            style={{ width: "100%", height: "100%" }}
+          />
+          {!hasFrame && (
+            <div
+              className="mp-muted"
+              style={{
+                position: "absolute",
+                inset: 0,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                padding: 16,
+                pointerEvents: "none",
               }}
-              onError={() => {
-                if (useDirectImg) {
-                  setTransport("ipc");
-                }
-              }}
-            />
-            <svg
-              className="mp-canvas-svg"
-              viewBox={`0 0 ${liveCoordW} ${liveCoordH}`}
-              preserveAspectRatio="none"
-              style={{ cursor: mode === "interact" ? (drag ? "grabbing" : "crosshair") : "pointer" }}
-              onPointerDown={handlePointerDown}
-              onPointerMove={handlePointerMove}
-              onPointerUp={(e) => void handlePointerUp(e)}
-              onPointerCancel={() => setDrag(null)}
             >
-              {/* Pick Element Bounding Boxes */}
-              {mode === "pick" &&
-                (frame?.elements ?? []).map((el) => {
-                  const isHovered = hoveredId === el.id;
-                  const isSelected = selectedEl?.id === el.id;
-                  const stroke = isSelected
-                    ? "#f97316"
-                    : isHovered
-                      ? "#38bdf8"
-                      : el.clickable
-                        ? "rgba(16,185,129,0.75)"
-                        : "rgba(148,163,184,0.35)";
-                  return (
-                    <g
-                      key={el.id}
-                      onMouseEnter={() => setHoveredId(el.id)}
-                      onMouseLeave={() => setHoveredId(null)}
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        setSelectedEl(el);
-                      }}
-                    >
-                      <rect
-                        x={el.bounds.x}
-                        y={el.bounds.y}
-                        width={Math.max(2, el.bounds.width)}
-                        height={Math.max(2, el.bounds.height)}
-                        fill={
-                          isSelected
-                            ? "rgba(249,115,22,0.18)"
-                            : isHovered
-                              ? "rgba(56,189,248,0.16)"
-                              : "transparent"
-                        }
-                        stroke={stroke}
-                        strokeWidth={isSelected || isHovered ? 3 : 1.5}
-                      />
-                    </g>
-                  );
-                })}
-
-              {/* Active User Drag Vector Preview */}
-              {drag && Math.hypot(drag.curX - drag.startX, drag.curY - drag.startY) > 10 && (
-                <g>
-                  <line
-                    x1={drag.startX}
-                    y1={drag.startY}
-                    x2={drag.curX}
-                    y2={drag.curY}
-                    stroke="#38bdf8"
-                    strokeWidth={Math.max(3, liveCoordW * 0.01)}
-                    strokeDasharray="8 5"
-                    strokeLinecap="round"
-                  />
-                  <circle cx={drag.startX} cy={drag.startY} r={Math.max(6, liveCoordW * 0.018)} fill="#38bdf8" opacity={0.7} />
-                  <circle cx={drag.curX} cy={drag.curY} r={Math.max(8, liveCoordW * 0.022)} fill="none" stroke="#38bdf8" strokeWidth={3} />
-                </g>
-              )}
-
-              {/* Real-Time Agent & User Touch Ripples / Swipe Trails */}
-              {ripples.map((r) => {
-                const color = r.actor === "agent" ? "#f97316" : "#38bdf8";
-                const radius = Math.max(12, liveCoordW * 0.04);
-                if (r.x !== undefined && r.y !== undefined && r.endX !== undefined && r.endY !== undefined) {
-                  return (
-                    <g key={r.seq}>
-                      <line
-                        x1={r.x}
-                        y1={r.y}
-                        x2={r.endX}
-                        y2={r.endY}
-                        stroke={color}
-                        strokeWidth={Math.max(4, liveCoordW * 0.012)}
-                        strokeLinecap="round"
-                        opacity={0.85}
-                      />
-                      <circle cx={r.endX} cy={r.endY} r={radius * 0.7} fill={color} className="mp-ripple" />
-                    </g>
-                  );
-                }
-                if (r.x !== undefined && r.y !== undefined) {
-                  return (
-                    <g key={r.seq}>
-                      <circle
-                        cx={r.x}
-                        cy={r.y}
-                        r={radius}
-                        fill="none"
-                        stroke={color}
-                        strokeWidth={Math.max(3, liveCoordW * 0.01)}
-                        className="mp-ripple"
-                      />
-                      <circle cx={r.x} cy={r.y} r={Math.max(4, liveCoordW * 0.014)} fill={color} opacity={0.9} />
-                    </g>
-                  );
-                }
-                return null;
+              {liveEnabled ? "Connecting live device mirror..." : "Mirror paused"}
+            </div>
+          )}
+          <svg
+            className="mp-canvas-svg"
+            viewBox={`0 0 ${liveCoordW} ${liveCoordH}`}
+            preserveAspectRatio="none"
+            style={{ cursor: mode === "interact" ? (drag ? "grabbing" : "crosshair") : "pointer" }}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={(e) => void handlePointerUp(e)}
+            onPointerCancel={() => setDrag(null)}
+          >
+            {/* Pick Element Bounding Boxes */}
+            {mode === "pick" &&
+              (frame?.elements ?? []).map((el) => {
+                const isHovered = hoveredId === el.id;
+                const isSelected = selectedEl?.id === el.id;
+                const stroke = isSelected
+                  ? "#f97316"
+                  : isHovered
+                    ? "#38bdf8"
+                    : el.clickable
+                      ? "rgba(16,185,129,0.75)"
+                      : "rgba(148,163,184,0.35)";
+                return (
+                  <g
+                    key={el.id}
+                    onMouseEnter={() => setHoveredId(el.id)}
+                    onMouseLeave={() => setHoveredId(null)}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      setSelectedEl(el);
+                    }}
+                  >
+                    <rect
+                      x={el.bounds.x}
+                      y={el.bounds.y}
+                      width={Math.max(2, el.bounds.width)}
+                      height={Math.max(2, el.bounds.height)}
+                      fill={
+                        isSelected
+                          ? "rgba(249,115,22,0.18)"
+                          : isHovered
+                            ? "rgba(56,189,248,0.16)"
+                            : "transparent"
+                      }
+                      stroke={stroke}
+                      strokeWidth={isSelected || isHovered ? 3 : 1.5}
+                    />
+                  </g>
+                );
               })}
-            </svg>
 
-            {/* Floating Real-Time Action HUD */}
-            {latestAction && (
-              <div className={`mp-hud-ticker ${latestAction.actor}`}>
-                <span>
-                  {latestAction.actor === "agent" ? "🤖 Agent" : "👆 You"} ·{" "}
-                  <strong>{latestAction.action}</strong>
-                  {latestAction.label ? ` ${latestAction.label}` : ""}
-                </span>
-                {latestAction.x !== undefined && latestAction.y !== undefined && (
-                  <span className="mp-mono mp-muted">
-                    ({latestAction.x},{latestAction.y})
-                  </span>
-                )}
-              </div>
+            {/* Active User Drag Vector Preview */}
+            {drag && Math.hypot(drag.curX - drag.startX, drag.curY - drag.startY) > 10 && (
+              <g>
+                <line
+                  x1={drag.startX}
+                  y1={drag.startY}
+                  x2={drag.curX}
+                  y2={drag.curY}
+                  stroke="#38bdf8"
+                  strokeWidth={Math.max(3, liveCoordW * 0.01)}
+                  strokeDasharray="8 5"
+                  strokeLinecap="round"
+                />
+                <circle cx={drag.startX} cy={drag.startY} r={Math.max(6, liveCoordW * 0.018)} fill="#38bdf8" opacity={0.7} />
+                <circle cx={drag.curX} cy={drag.curY} r={Math.max(8, liveCoordW * 0.022)} fill="none" stroke="#38bdf8" strokeWidth={3} />
+              </g>
             )}
-          </div>
-        ) : (
-          <div className="mp-card mp-muted" style={{ padding: 24 }}>
-            {liveEnabled ? "Connecting live device mirror..." : "Mirror paused — click PAUSED to resume live stream"}
-          </div>
-        )}
+
+            {/* Real-Time Agent & User Touch Ripples / Swipe Trails */}
+            {ripples.map((r) => {
+              const color = r.actor === "agent" ? "#f97316" : "#38bdf8";
+              const radius = Math.max(12, liveCoordW * 0.04);
+              if (r.x !== undefined && r.y !== undefined && r.endX !== undefined && r.endY !== undefined) {
+                return (
+                  <g key={r.seq}>
+                    <line
+                      x1={r.x}
+                      y1={r.y}
+                      x2={r.endX}
+                      y2={r.endY}
+                      stroke={color}
+                      strokeWidth={Math.max(4, liveCoordW * 0.012)}
+                      strokeLinecap="round"
+                      opacity={0.85}
+                    />
+                    <circle cx={r.endX} cy={r.endY} r={radius * 0.7} fill={color} className="mp-ripple" />
+                  </g>
+                );
+              }
+              if (r.x !== undefined && r.y !== undefined) {
+                return (
+                  <g key={r.seq}>
+                    <circle
+                      cx={r.x}
+                      cy={r.y}
+                      r={radius}
+                      fill="none"
+                      stroke={color}
+                      strokeWidth={Math.max(3, liveCoordW * 0.01)}
+                      className="mp-ripple"
+                    />
+                    <circle cx={r.x} cy={r.y} r={Math.max(4, liveCoordW * 0.014)} fill={color} opacity={0.9} />
+                  </g>
+                );
+              }
+              return null;
+            })}
+          </svg>
+
+          {/* Floating Real-Time Action HUD */}
+          {latestAction && (
+            <div className={`mp-hud-ticker ${latestAction.actor}`}>
+              <span>
+                {latestAction.actor === "agent" ? "🤖 Agent" : "👆 You"} ·{" "}
+                <strong>{latestAction.action}</strong>
+                {latestAction.label ? ` ${latestAction.label}` : ""}
+              </span>
+              {latestAction.x !== undefined && latestAction.y !== undefined && (
+                <span className="mp-mono mp-muted">
+                  ({latestAction.x},{latestAction.y})
+                </span>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Quick Gesture & Input Bar */}

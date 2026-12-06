@@ -239,6 +239,24 @@ func findStartCode(_ data: [UInt8], from start: Int) -> (pos: Int, len: Int)? {
 }
 
 while true {
+  var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+  let ready = Darwin.poll(&pfd, 1, 15)
+  if ready == 0 {
+    // 15ms idle on stdin: flush complete trailing NAL so static/final frames land immediately
+    if let first = findStartCode(buffer, from: 0) {
+      let nalStart = first.pos + first.len
+      if nalStart < buffer.count {
+        decoder.processNal(Array(buffer[nalStart..<buffer.count]))
+      }
+      buffer.removeAll(keepingCapacity: true)
+    }
+    continue
+  }
+  if ready < 0 {
+    if errno == EINTR { continue }
+    break
+  }
+
   let n = Darwin.read(STDIN_FILENO, &readChunk, readChunk.count)
   if n <= 0 { break }
   buffer.append(contentsOf: readChunk[0..<n])
@@ -296,7 +314,7 @@ export class H264StreamDecoder {
       return this.binaryPath;
     }
     const binDir = ensureDir(path.join(this.dataDir, "bin"));
-    const outBin = path.join(binDir, "h264-to-mjpeg-v2");
+    const outBin = path.join(binDir, "h264-to-mjpeg-v3");
     if (fs.existsSync(outBin)) {
       this.binaryPath = outBin;
       return outBin;
@@ -309,7 +327,7 @@ export class H264StreamDecoder {
     if (!swiftc) return null;
 
     this.compilePromise = (async () => {
-      const srcFile = path.join(binDir, "h264-to-mjpeg-v2.swift");
+      const srcFile = path.join(binDir, "h264-to-mjpeg-v3.swift");
       const moduleCacheDir = ensureDir(path.join(binDir, "module-cache"));
       fs.writeFileSync(srcFile, H264_TO_MJPEG_SWIFT, "utf8");
       const res = await execCommand(

@@ -226,12 +226,12 @@ body,
 
 .mp-canvas-img {
   display: block;
-  max-height: 460px;
+  height: 460px;
   max-width: 100%;
   width: auto;
-  height: auto;
   pointer-events: none;
   -webkit-user-drag: none;
+  background: #0d1117;
 }
 
 .mp-canvas-svg {

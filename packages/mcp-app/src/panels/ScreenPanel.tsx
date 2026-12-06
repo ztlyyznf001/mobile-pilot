@@ -321,8 +321,9 @@ export const ScreenPanel: React.FC<Props> = ({
   }, [liveEnabled, caps.canServerTools, bridge, device.id, quality, enqueueDataUrl]);
 
   // Step 2A: Direct binary MJPEG fetch stream -> zero-copy Blob -> GPU Canvas (0 flicker, 0 base64!)
+  // NOTE: Do NOT put `transport` in deps, otherwise setTransport("direct") aborts the live fetch!
   useEffect(() => {
-    if (!liveEnabled || !streamUrl || transport === "ipc") return;
+    if (!liveEnabled || !streamUrl) return;
     const controller = new AbortController();
     let cancelled = false;
 
@@ -347,11 +348,13 @@ export const ScreenPanel: React.FC<Props> = ({
           if (!value || value.length === 0) continue;
           const { frames, remainder } = extractJpegsFromChunk(carry, value);
           carry = remainder;
-          // Paint only the newest frame in this chunk for minimal latency
           const newest = frames[frames.length - 1];
           if (newest && newest.length > 500) {
             enqueueBlob(new Blob([newest.buffer as ArrayBuffer], { type: "image/jpeg" }));
           }
+        }
+        if (!cancelled) {
+          setTransport("ipc");
         }
       } catch {
         if (!cancelled) {
@@ -367,7 +370,7 @@ export const ScreenPanel: React.FC<Props> = ({
       cancelled = true;
       controller.abort();
     };
-  }, [liveEnabled, streamUrl, transport, enqueueBlob]);
+  }, [liveEnabled, streamUrl, enqueueBlob]);
 
   // Step 2B: Direct Mode SSE EventSource for 0ms Agent/User ripples + live FPS metadata
   useEffect(() => {
@@ -697,7 +700,8 @@ export const ScreenPanel: React.FC<Props> = ({
     liveBackend.startsWith("adb-h264") ||
     transport === "direct";
   const backendLabel = BACKEND_LABEL[liveBackend] ?? (liveBackend || "connecting");
-  const transportTag = transport === "direct" ? "Direct" : transport === "ipc" ? "Turbo IPC" : "";
+  const transportTag =
+    transport === "direct" ? "Canvas Direct" : transport === "ipc" ? "Canvas IPC" : "Canvas";
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>

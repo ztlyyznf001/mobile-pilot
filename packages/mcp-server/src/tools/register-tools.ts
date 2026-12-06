@@ -16,12 +16,14 @@ import type { DeviceRegistry } from "../drivers/device-registry.js";
 import type { IosSidecarClient } from "../drivers/ios/sidecar-client.js";
 import type { WdaManager } from "../drivers/ios/wda-manager.js";
 import { buildAndroidApp, buildIosApp } from "../services/builder.js";
+import type { SomAnnotator } from "../services/som-annotator.js";
 
 export interface ToolContext {
   registry: DeviceRegistry;
   logHub: LogHub;
   sidecar: IosSidecarClient;
   wda: WdaManager;
+  som?: SomAnnotator;
   dataDir: string;
 }
 
@@ -86,10 +88,14 @@ export function registerPhase1Tools(server: McpServer, ctx: ToolContext): void {
     "List connected iOS & Android physical devices (USB/Wi-Fi) and booted simulators/emulators with health state and capabilities.",
     {
       platform: PlatformSchema.optional().describe("Filter by platform: 'ios' or 'android'."),
+      refresh: z
+        .boolean()
+        .optional()
+        .describe("Bypass short device cache and force an immediate hardware rescan (default: false)."),
     },
-    async ({ platform }) => {
+    async ({ platform, refresh }) => {
       try {
-        const devices = await ctx.registry.listDevices(platform);
+        const devices = await ctx.registry.listDevices(platform, { forceRefresh: refresh });
         return jsonText({
           count: devices.length,
           devices,
@@ -209,7 +215,9 @@ export function registerPhase1Tools(server: McpServer, ctx: ToolContext): void {
 
         if (action === "android_wifi_connect") {
           if (!address) return errorResult("android_wifi_connect requires 'address' (IP:PORT).");
-          return jsonText(await ctx.registry.android.connectWifi(address));
+          const res = await ctx.registry.android.connectWifi(address);
+          ctx.registry.invalidateCache("android");
+          return jsonText(res);
         }
 
         if (action === "android_reverse") {
@@ -624,7 +632,20 @@ export function registerPhase1Tools(server: McpServer, ctx: ToolContext): void {
         > = [{ type: "text", text: JSON.stringify(res, null, 2) }];
 
         if (includeInlineImage) {
-          const preview = await createInlinePreview(res.filePath);
+          let preview: { base64: string; mimeType: string } | null = null;
+          if (ctx.som) {
+            const fast = await ctx.som.annotate({
+              inputPngPath: res.filePath,
+              elements: [],
+              maxDimension: 960,
+            });
+            if (fast.success && fast.base64 && fast.mimeType) {
+              preview = { base64: fast.base64, mimeType: fast.mimeType };
+            }
+          }
+          if (!preview) {
+            preview = await createInlinePreview(res.filePath);
+          }
           if (preview) {
             content.push({
               type: "image",

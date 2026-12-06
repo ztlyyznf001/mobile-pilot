@@ -247,35 +247,23 @@ export function registerWorkbenchApp(server: McpServer, ctx: WorkbenchContext): 
     },
     async ({ deviceId, maxDimension }) => {
       const device = await ctx.registry.resolveDevice({ deviceId });
-      // Capture clean unannotated image so the React canvas draws interactive hoverable SVG overlays
-      const { result } = await ctx.ui.snapshot(device, {
+      // Capture clean unannotated image + single-pass JPEG preview in one round-trip
+      const { result, inlineImage } = await ctx.ui.snapshot(device, {
         includeScreenshot: true,
         annotate: false,
         maxElements: 100,
+        maxDimension,
       });
 
-      let imageBase64: string | undefined;
-      let imageMimeType: string | undefined;
+      let imageBase64 = inlineImage?.base64;
+      let imageMimeType = inlineImage?.mimeType;
 
-      if (result.screenshotPath && fs.existsSync(result.screenshotPath)) {
-        const outJpg = result.screenshotPath.replace(/\.png$/i, ".wb.jpg");
-        const compressed = await ctx.som.annotate({
-          inputPngPath: result.screenshotPath,
-          outputJpgPath: outJpg,
-          elements: [],
-          maxDimension,
-        });
-        if (compressed.success && compressed.base64) {
-          imageBase64 = compressed.base64;
-          imageMimeType = compressed.mimeType ?? "image/jpeg";
-        } else {
-          const raw = fs.readFileSync(result.screenshotPath);
-          if (raw.length <= 900 * 1024) {
-            imageBase64 = raw.toString("base64");
-            imageMimeType = "image/png";
-          }
+      if (!imageBase64 && result.screenshotPath && fs.existsSync(result.screenshotPath)) {
+        const raw = fs.readFileSync(result.screenshotPath);
+        if (raw.length <= 900 * 1024) {
+          imageBase64 = raw.toString("base64");
+          imageMimeType = "image/png";
         }
-        fs.rmSync(outJpg, { force: true });
       }
 
       return appJsonResult({

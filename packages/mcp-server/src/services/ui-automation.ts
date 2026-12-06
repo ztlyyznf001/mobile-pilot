@@ -32,6 +32,9 @@ export interface UiSnapshotOptions {
   annotate?: boolean;
   interactiveOnly?: boolean;
   maxElements?: number;
+  maxDimension?: number;
+  skipActiveApp?: boolean;
+  skipInlineImage?: boolean;
 }
 
 export interface UiActParams {
@@ -103,10 +106,16 @@ export class UiAutomationService {
     let screenshotPath: string | undefined;
 
     if (device.platform === "android") {
-      const [activity, size, dumpRes] = await Promise.all([
-        this.androidUi.getCurrentActivity(device).catch(() => undefined),
+      // Run UI dump, activity/size metadata, and screenshot ALL in parallel
+      const [activity, size, dumpRes, shotRes] = await Promise.all([
+        options.skipActiveApp
+          ? Promise.resolve(undefined)
+          : this.androidUi.getCurrentActivity(device).catch(() => undefined),
         this.androidUi.getScreenSize(device).catch(() => ({ width: undefined, height: undefined })),
         this.androidUi.dumpUiXml(device),
+        includeScreenshot
+          ? this.registry.android.takeScreenshot(device, rawPngPath)
+          : Promise.resolve(null),
       ]);
       currentScreen = activity;
       backend = dumpRes.backend;
@@ -123,12 +132,11 @@ export class UiAutomationService {
       elements = pruned.elements;
       compactTree = pruned.compactTree;
 
-      if (includeScreenshot) {
-        const shot = await this.registry.android.takeScreenshot(device, rawPngPath);
-        if (shot.success && shot.filePath) {
-          screenshotPath = shot.filePath;
+      if (shotRes) {
+        if (shotRes.success && shotRes.filePath) {
+          screenshotPath = shotRes.filePath;
         } else {
-          warnings.push(`Screenshot skipped: ${shot.message}`);
+          warnings.push(`Screenshot skipped: ${shotRes.message}`);
         }
       }
     } else {
@@ -136,9 +144,13 @@ export class UiAutomationService {
       const wdaStatus = await this.wda.checkStatus(device);
       if (wdaStatus.ready) {
         backend = "ios-wda";
-        const [sourceJson, activeApp] = await Promise.all([
+        // Run WDA source tree, activeAppInfo, and screenshot ALL in parallel
+        const [sourceJson, activeApp, shotBase64] = await Promise.all([
           this.wda.getSourceJson(device),
-          this.wda.getActiveAppInfo(device),
+          options.skipActiveApp ? Promise.resolve(null) : this.wda.getActiveAppInfo(device),
+          includeScreenshot
+            ? this.wda.screenshotBase64(device).catch(() => null)
+            : Promise.resolve(null),
         ]);
         const parsed = parseIosWdaJson(sourceJson);
         currentScreen = activeApp?.bundleId ?? activeApp?.name ?? parsed.activeApp;
@@ -155,11 +167,10 @@ export class UiAutomationService {
         compactTree = pruned.compactTree;
 
         if (includeScreenshot) {
-          try {
-            const b64 = await this.wda.screenshotBase64(device);
-            fs.writeFileSync(rawPngPath, Buffer.from(b64, "base64"));
+          if (shotBase64) {
+            fs.writeFileSync(rawPngPath, Buffer.from(shotBase64, "base64"));
             screenshotPath = rawPngPath;
-          } catch {
+          } else {
             const fallbackShot = await this.registry.ios.takeScreenshot(device, rawPngPath);
             if (fallbackShot.success) screenshotPath = fallbackShot.filePath;
           }
@@ -190,13 +201,14 @@ export class UiAutomationService {
     let annotatedScreenshotPath: string | undefined;
     let inlineImage: { base64: string; mimeType: string } | undefined;
 
-    if (screenshotPath && annotate && elements.length > 0) {
+    if (!options.skipInlineImage && screenshotPath && annotate && elements.length > 0) {
       const somRes = await this.som.annotate({
         inputPngPath: screenshotPath,
         outputJpgPath: somJpgPath,
         elements,
         coordWidth: screenWidth,
         coordHeight: screenHeight,
+        maxDimension: options.maxDimension,
       });
       if (somRes.success && somRes.outputPath && somRes.base64 && somRes.mimeType) {
         annotatedScreenshotPath = somRes.outputPath;
@@ -204,14 +216,15 @@ export class UiAutomationService {
       }
     }
 
-    // If no SoM overlay was generated (e.g. degraded mode), still provide resized JPEG/PNG preview
-    if (!inlineImage && screenshotPath && fs.existsSync(screenshotPath)) {
+    // If no SoM overlay was generated (e.g. degraded mode or annotate=false), produce single-pass resized JPEG preview
+    if (!options.skipInlineImage && !inlineImage && screenshotPath && fs.existsSync(screenshotPath)) {
       const somFallback = await this.som.annotate({
         inputPngPath: screenshotPath,
-        outputJpgPath: somJpgPath,
+        outputJpgPath: annotate ? somJpgPath : undefined,
         elements: [],
         coordWidth: screenWidth,
         coordHeight: screenHeight,
+        maxDimension: options.maxDimension,
       });
       if (somFallback.success && somFallback.base64 && somFallback.mimeType) {
         inlineImage = { base64: somFallback.base64, mimeType: somFallback.mimeType };
@@ -314,10 +327,10 @@ export class UiAutomationService {
       stableFrames?: number;
       ignoreSpinners?: boolean;
     } = {},
-  ): Promise<UiWaitIdleResult> {
+  ): Promise<UiWaitIdleResult & { lastSnapshot?: UiSnapshotResult }> {
     const start = Date.now();
-    const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 6_000, 500), 30_000);
-    const pollMs = Math.min(Math.max(options.pollIntervalMs ?? 350, 150), 2_000);
+    const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 6_000, 300), 30_000);
+    const pollMs = Math.min(Math.max(options.pollIntervalMs ?? 150, 80), 2_000);
     const requiredStable = Math.min(Math.max(options.stableFrames ?? 2, 2), 5);
     const ignoreSpinners = options.ignoreSpinners ?? false;
 
@@ -325,17 +338,20 @@ export class UiAutomationService {
     let consecutiveMatches = 0;
     let lastFingerprint = "";
     let lastSpinners: string[] = [];
+    let lastSnapshot: UiSnapshotResult | undefined;
 
     while (true) {
       attempts++;
       const { result } = await this.snapshot(device, {
         includeScreenshot: false,
         annotate: false,
+        skipActiveApp: true,
       });
+      lastSnapshot = result;
 
       // Graceful settle fallback when UI tree backend (e.g. WDA) is unavailable
       if (result.elements.length === 0 && result.backend.includes("screenshot-only")) {
-        await new Promise((r) => setTimeout(r, Math.min(600, timeoutMs)));
+        await new Promise((r) => setTimeout(r, Math.min(200, timeoutMs)));
         return {
           settled: true,
           deviceId: device.id,
@@ -345,6 +361,7 @@ export class UiAutomationService {
           fingerprint: "screenshot-only-fallback",
           remainingSpinners: [],
           message: `UI tree unavailable (${result.backend}); completed timed settle pause.`,
+          lastSnapshot,
         };
       }
 
@@ -369,6 +386,7 @@ export class UiAutomationService {
           fingerprint: fp,
           remainingSpinners: [],
           message: `UI settled after ${Date.now() - start}ms (${attempts} poll(s), fingerprint=${fp})`,
+          lastSnapshot,
         };
       }
 
@@ -385,6 +403,7 @@ export class UiAutomationService {
             lastSpinners.length > 0
               ? `UI did not settle within ${timeoutMs}ms (active spinner(s): ${lastSpinners.join(", ")})`
               : `UI layout kept changing until ${timeoutMs}ms timeout (${attempts} poll(s))`,
+          lastSnapshot,
         };
       }
 
@@ -415,7 +434,11 @@ export class UiAutomationService {
         };
       } else {
         beforeSnap = (
-          await this.snapshot(device, { includeScreenshot: false, annotate: false })
+          await this.snapshot(device, {
+            includeScreenshot: false,
+            annotate: false,
+            skipActiveApp: true,
+          })
         ).result;
       }
       if (this.logHub) {
@@ -429,6 +452,7 @@ export class UiAutomationService {
     }
 
     const enhanced: UiActEnhancedResult = { ...baseResult };
+    let settledSnapshot: UiSnapshotResult | undefined;
 
     if (wantSettle) {
       const idle = await this.waitIdle(device, {
@@ -436,12 +460,20 @@ export class UiAutomationService {
       });
       enhanced.settled = idle.settled;
       enhanced.settleElapsedMs = idle.elapsedMs;
+      settledSnapshot = idle.lastSnapshot;
     }
 
     if (wantDiff && beforeSnap) {
-      const afterSnap = (
-        await this.snapshot(device, { includeScreenshot: false, annotate: false })
-      ).result;
+      // Reuse the final settled snapshot from waitIdle instead of doing a redundant UI tree dump
+      const afterSnap =
+        settledSnapshot ??
+        (
+          await this.snapshot(device, {
+            includeScreenshot: false,
+            annotate: false,
+            skipActiveApp: true,
+          })
+        ).result;
       enhanced.diff = diffUiSnapshots(beforeSnap, afterSnap);
 
       if (this.logHub && beforeLogCursor !== undefined) {
@@ -669,13 +701,17 @@ export class UiAutomationService {
   ): Promise<UiAssertResult> {
     const start = Date.now();
     const expectExists = options.exists ?? true;
-    const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 5_000, 500), 30_000);
-    const interval = Math.max(options.pollIntervalMs ?? 600, 250);
+    const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 5_000, 300), 30_000);
+    const interval = Math.max(options.pollIntervalMs ?? 200, 100);
     let attempts = 0;
 
     while (true) {
       attempts++;
-      const { result } = await this.snapshot(device, { includeScreenshot: false, annotate: false });
+      const { result } = await this.snapshot(device, {
+        includeScreenshot: false,
+        annotate: false,
+        skipActiveApp: true,
+      });
       const matched = result.elements.find((el) => {
         if (options.role && el.role.toLowerCase() !== options.role.toLowerCase()) return false;
         if (
@@ -744,8 +780,9 @@ export class UiAutomationService {
           bundleId: options.bundleId,
           workspaceRoot: options.workspaceRoot,
           limit: 3,
+          quickCountOnly: true,
         })
-        .catch(() => ({ reports: [], message: "" })),
+        .catch(() => ({ reports: [], recentCount: 0, message: "" })),
     ]);
 
     const logRes = options.logHub.query(device, {
@@ -775,7 +812,7 @@ export class UiAutomationService {
       })),
       logCollectorActive: logRes.collectorActive,
       nextLogCursor: logRes.nextCursor,
-      recentCrashCount: crashRes.reports.length,
+      recentCrashCount: crashRes.recentCount ?? crashRes.reports.length,
       warnings: snap.warnings,
     };
   }

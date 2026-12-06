@@ -316,8 +316,17 @@ function detectAndroidProject(
   };
 }
 
-export function detectMobileProject(workspaceRoot: string): DetectedProject {
+const projectDetectCache = new Map<string, { value: DetectedProject; expiresAt: number }>();
+const PROJECT_DETECT_TTL_MS = 5_000;
+
+export function detectMobileProject(workspaceRoot: string, forceRefresh = false): DetectedProject {
   const resolvedRoot = path.resolve(workspaceRoot);
+  if (!forceRefresh) {
+    const cached = projectDetectCache.get(resolvedRoot);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.value;
+    }
+  }
   const mobdevConfig = parseMobdevConfig(resolvedRoot);
   const adapterConfig = mobdevConfig ? null : parseMobileDevAdapterMarkdown(resolvedRoot);
   const effectiveConfig = mobdevConfig ?? adapterConfig ?? {};
@@ -343,7 +352,7 @@ export function detectMobileProject(workspaceRoot: string): DetectedProject {
     ]),
   );
 
-  return {
+  const result: DetectedProject = {
     workspaceRoot: resolvedRoot,
     configSource,
     platforms,
@@ -351,4 +360,9 @@ export function detectMobileProject(workspaceRoot: string): DetectedProject {
     android,
     allowedPackages,
   };
+  projectDetectCache.set(resolvedRoot, {
+    value: result,
+    expiresAt: Date.now() + PROJECT_DETECT_TTL_MS,
+  });
+  return result;
 }

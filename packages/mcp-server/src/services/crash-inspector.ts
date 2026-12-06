@@ -317,6 +317,8 @@ function findAndroidMappingFile(workspaceRoot?: string): string | undefined {
 }
 
 export class CrashInspector {
+  private readonly dsymCache = new Map<string, { file?: string; expiresAt: number }>();
+
   constructor(
     private readonly sidecar: IosSidecarClient,
     private readonly logHub: LogHub,
@@ -329,8 +331,18 @@ export class CrashInspector {
     processName?: string;
     workspaceRoot?: string;
     limit?: number;
-  }): Promise<{ reports: CrashReportSummary[]; message: string }> {
+    /** Fast count-only path for device_state_brief (skips dSYM tree walks, atos, and dropbox dumps) */
+    quickCountOnly?: boolean;
+  }): Promise<{ reports: CrashReportSummary[]; message: string; recentCount?: number }> {
     const limit = Math.min(Math.max(options.limit ?? 3, 1), 10);
+    if (options.quickCountOnly) {
+      const count = await this.quickCountRecentCrashes(options.device, options.bundleId, options.processName);
+      return {
+        reports: [],
+        recentCount: count,
+        message: `${count} recent crash indicator(s)`,
+      };
+    }
     if (options.device.platform === "ios") {
       return this.inspectIos(options.device, {
         bundleId: options.bundleId,
@@ -344,6 +356,43 @@ export class CrashInspector {
       workspaceRoot: options.workspaceRoot,
       limit,
     });
+  }
+
+  private async quickCountRecentCrashes(
+    device: MobileDevice,
+    bundleId?: string,
+    processName?: string,
+  ): Promise<number> {
+    if (device.platform === "ios" && device.kind === "simulator") {
+      const diagDir = path.join(os.homedir(), "Library", "Logs", "DiagnosticReports");
+      if (!fs.existsSync(diagDir)) return 0;
+      const filter = (processName ?? bundleId?.split(".").at(-1) ?? "").toLowerCase();
+      const recentCutoff = Date.now() - 10 * 60_000;
+      try {
+        let count = 0;
+        for (const f of fs.readdirSync(diagDir)) {
+          if (!f.endsWith(".ips") && !f.endsWith(".crash")) continue;
+          if (filter && !f.toLowerCase().includes(filter)) continue;
+          try {
+            if (fs.statSync(path.join(diagDir, f)).mtimeMs >= recentCutoff) {
+              count++;
+            }
+          } catch {
+            // ignore vanished file
+          }
+        }
+        return count;
+      } catch {
+        return 0;
+      }
+    }
+    // Physical iOS or Android: check in-memory buffered fatal logs in O(1) without blocking
+    const logRes = this.logHub.query(device, {
+      minLevel: "error",
+      regex: "FATAL EXCEPTION|AndroidRuntime|EXC_BAD_ACCESS|SIGABRT|SIGSEGV",
+      limit: 10,
+    });
+    return logRes.entries.length;
   }
 
   private async symbolicateIosFrames(
@@ -360,7 +409,15 @@ export class CrashInspector {
       path.join(os.homedir(), "Library", "Developer", "Xcode", "DerivedData"),
     ].filter(Boolean);
 
-    const dwarfBin = findMatchingDsym(searchRoots, appImage.name);
+    const cacheKey = `${appImage.name}\0${searchRoots.join("|")}`;
+    let dwarfBin: string | undefined;
+    const cachedDsym = this.dsymCache.get(cacheKey);
+    if (cachedDsym && Date.now() < cachedDsym.expiresAt) {
+      dwarfBin = cachedDsym.file;
+    } else {
+      dwarfBin = findMatchingDsym(searchRoots, appImage.name);
+      this.dsymCache.set(cacheKey, { file: dwarfBin, expiresAt: Date.now() + 30_000 });
+    }
     if (!dwarfBin) return;
 
     const res = await execCommand(
@@ -486,16 +543,24 @@ export class CrashInspector {
     const mappingFile = findAndroidMappingFile(opts.workspaceRoot);
     const retraceBin = mappingFile ? resolveExecutable("retrace") : null;
 
-    // 1. Query dropbox crash & ANR entries
-    for (const [tag, kind] of [
-      ["data_app_crash", "crash"],
-      ["data_app_anr", "anr"],
-    ] as const) {
-      const res = await execCommand(
-        "adb",
-        ["-s", device.id, "shell", "dumpsys", "dropbox", "--print", tag],
-        { timeoutMs: 12_000, maxBuffer: 10 * 1024 * 1024 },
-      );
+    // 1. Query dropbox crash & ANR entries in parallel
+    const dropboxResults = await Promise.all(
+      (
+        [
+          ["data_app_crash", "crash"],
+          ["data_app_anr", "anr"],
+        ] as const
+      ).map(async ([tag, kind]) => ({
+        kind,
+        res: await execCommand(
+          "adb",
+          ["-s", device.id, "shell", "dumpsys", "dropbox", "--print", tag],
+          { timeoutMs: 12_000, maxBuffer: 10 * 1024 * 1024 },
+        ),
+      })),
+    );
+
+    for (const { kind, res } of dropboxResults) {
       if (res.exitCode !== 0 || !res.stdout.trim()) continue;
 
       const blocks = res.stdout

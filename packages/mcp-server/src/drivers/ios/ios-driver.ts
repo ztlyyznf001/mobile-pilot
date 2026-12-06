@@ -84,75 +84,36 @@ function parseSimRuntimeVersion(runtimeKey: string): string | undefined {
 
 export class IosDriver implements PlatformDriver {
   readonly platform = "ios" as const;
+  private devicectlBackoffUntil = 0;
 
   constructor(private readonly sidecar: IosSidecarClient) {}
 
-  async listPhysicalDevices(sidecarCaps?: SidecarCapabilities | null): Promise<MobileDevice[]> {
+  private async fetchRawPhysicalDevices(): Promise<DevicectlDevice[]> {
+    if (Date.now() < this.devicectlBackoffUntil) {
+      return [];
+    }
     const tmpFile = path.join(
       os.tmpdir(),
-      `mobile-pilot-devicectl-${process.pid}-${Date.now()}.json`,
+      `mobile-pilot-devicectl-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.json`,
     );
     try {
       const res = await execCommand(
         "xcrun",
         ["devicectl", "list", "devices", "--json-output", tmpFile],
-        { timeoutMs: 15_000 },
+        { timeoutMs: 4_000 },
       );
+      if (res.timedOut) {
+        // Back off briefly when CoreDevice daemon is unreachable (e.g. restricted sandbox)
+        this.devicectlBackoffUntil = Date.now() + 15_000;
+        return [];
+      }
       if (res.exitCode !== 0 || !fs.existsSync(tmpFile)) {
         return [];
       }
       const parsed = JSON.parse(fs.readFileSync(tmpFile, "utf8")) as {
         result?: { devices?: DevicectlDevice[] };
       };
-      const rawDevices = parsed.result?.devices ?? [];
-      const tunnelUdids = new Set((sidecarCaps?.tunnelDevices ?? []).map((d) => d.udid));
-
-      const devices: MobileDevice[] = [];
-      for (const d of rawDevices) {
-        if (!isPhysicalDevicectlDevice(d)) continue;
-
-        const udid = d.hardwareProperties?.udid ?? d.identifier ?? "";
-        if (!udid) continue;
-
-        const state = mapDevicectlState(d.connectionProperties);
-        const degradedReasons: string[] = [];
-
-        if (d.deviceProperties?.developerModeStatus === "disabled") {
-          degradedReasons.push("iOS Developer Mode is disabled on device");
-        }
-        const hasTunnel = tunnelUdids.has(udid);
-        if (!sidecarCaps?.pymobiledevice3Installed) {
-          degradedReasons.push("pymobiledevice3 not installed (syslog/physical screenshot limited)");
-        } else if (!hasTunnel) {
-          degradedReasons.push("pymobiledevice3 tunneld not active for iOS 17+ DVT/syslog");
-        }
-        degradedReasons.push("WDA not active (UI automation in Phase 2)");
-
-        devices.push({
-          id: udid,
-          udid,
-          platform: "ios",
-          kind: "physical",
-          name: d.deviceProperties?.name ?? d.hardwareProperties?.marketingName ?? udid,
-          model: d.hardwareProperties?.marketingName ?? d.hardwareProperties?.productType,
-          osVersion: d.deviceProperties?.osVersionNumber,
-          abi: d.hardwareProperties?.cpuType?.name ?? "arm64",
-          connection: mapConnectionType(d.connectionProperties?.transportType),
-          state,
-          capabilities: {
-            build: true,
-            install: state === "connected",
-            launch: state === "connected",
-            logs: state === "connected",
-            screenshot: Boolean(sidecarCaps?.pymobiledevice3Installed && hasTunnel),
-            uiAutomation: false,
-            webview: Boolean(sidecarCaps?.pymobiledevice3Installed && hasTunnel),
-            sandbox: state === "connected",
-            degradedReasons,
-          },
-        });
-      }
-      return devices;
+      return (parsed.result?.devices ?? []).filter(isPhysicalDevicectlDevice);
     } catch {
       return [];
     } finally {
@@ -160,9 +121,75 @@ export class IosDriver implements PlatformDriver {
     }
   }
 
+  async listPhysicalDevices(sidecarCaps?: SidecarCapabilities | null): Promise<MobileDevice[]> {
+    const rawDevices = await this.fetchRawPhysicalDevices();
+    if (rawDevices.length === 0) return [];
+
+    let effectiveCaps = sidecarCaps;
+    if (effectiveCaps === undefined) {
+      try {
+        effectiveCaps = await this.sidecar.getCapabilities();
+      } catch {
+        effectiveCaps = null;
+      }
+    }
+    return this.mapPhysicalDevices(rawDevices, effectiveCaps);
+  }
+
+  private mapPhysicalDevices(
+    rawDevices: DevicectlDevice[],
+    sidecarCaps: SidecarCapabilities | null,
+  ): MobileDevice[] {
+    const tunnelUdids = new Set((sidecarCaps?.tunnelDevices ?? []).map((d) => d.udid));
+    const devices: MobileDevice[] = [];
+    for (const d of rawDevices) {
+      const udid = d.hardwareProperties?.udid ?? d.identifier ?? "";
+      if (!udid) continue;
+
+      const state = mapDevicectlState(d.connectionProperties);
+      const degradedReasons: string[] = [];
+
+      if (d.deviceProperties?.developerModeStatus === "disabled") {
+        degradedReasons.push("iOS Developer Mode is disabled on device");
+      }
+      const hasTunnel = tunnelUdids.has(udid);
+      if (!sidecarCaps?.pymobiledevice3Installed) {
+        degradedReasons.push("pymobiledevice3 not installed (syslog/physical screenshot limited)");
+      } else if (!hasTunnel) {
+        degradedReasons.push("pymobiledevice3 tunneld not active for iOS 17+ DVT/syslog");
+      }
+
+      devices.push({
+        id: udid,
+        udid,
+        platform: "ios",
+        kind: "physical",
+        name: d.deviceProperties?.name ?? d.hardwareProperties?.marketingName ?? udid,
+        model: d.hardwareProperties?.marketingName ?? d.hardwareProperties?.productType,
+        osVersion: d.deviceProperties?.osVersionNumber,
+        abi: d.hardwareProperties?.cpuType?.name ?? "arm64",
+        connection: mapConnectionType(d.connectionProperties?.transportType),
+        state,
+        capabilities: {
+          build: true,
+          install: state === "connected",
+          launch: state === "connected",
+          logs: state === "connected",
+          screenshot: Boolean(sidecarCaps?.pymobiledevice3Installed && hasTunnel),
+          uiAutomation: false,
+          webview: Boolean(sidecarCaps?.pymobiledevice3Installed && hasTunnel),
+          sandbox: state === "connected",
+          degradedReasons,
+        },
+      });
+    }
+    return devices;
+  }
+
   async listSimulators(): Promise<MobileDevice[]> {
-    const res = await execCommand("xcrun", ["simctl", "list", "devices", "available", "--json"], {
-      timeoutMs: 10_000,
+    // Query only booted simulators (2x faster and ~10x smaller JSON than 'available')
+    const res = await execCommand("xcrun", ["simctl", "list", "devices", "booted", "--json"], {
+      timeoutMs: 5_000,
     });
     if (res.exitCode !== 0) return [];
     try {
@@ -173,9 +200,7 @@ export class IosDriver implements PlatformDriver {
         const osVersion = parseSimRuntimeVersion(runtime);
         for (const sim of list) {
           if (sim.isAvailable === false) continue;
-          const isBooted = sim.state.toLowerCase() === "booted";
-          // Include booted simulators and keep list concise (or all available marked shutdown)
-          if (!isBooted) continue;
+          if (sim.state.toLowerCase() !== "booted") continue;
           devices.push({
             id: sim.udid,
             udid: sim.udid,
@@ -208,25 +233,40 @@ export class IosDriver implements PlatformDriver {
   }
 
   async listDevices(): Promise<MobileDevice[]> {
-    let sidecarCaps: SidecarCapabilities | null = null;
-    try {
-      sidecarCaps = await this.sidecar.getCapabilities();
-    } catch {
-      sidecarCaps = null;
-    }
-    const [physical, simulators] = await Promise.all([
-      this.listPhysicalDevices(sidecarCaps),
+    // Run physical + simulator discovery immediately in parallel; only touch Python sidecar if physical iOS devices exist
+    const [rawPhysical, simulators] = await Promise.all([
+      this.fetchRawPhysicalDevices(),
       this.listSimulators(),
     ]);
+    let physical: MobileDevice[] = [];
+    if (rawPhysical.length > 0) {
+      let sidecarCaps: SidecarCapabilities | null = null;
+      try {
+        sidecarCaps = await this.sidecar.getCapabilities();
+      } catch {
+        sidecarCaps = null;
+      }
+      physical = this.mapPhysicalDevices(rawPhysical, sidecarCaps);
+    }
     const simIds = new Set(simulators.map((s) => s.id));
     const filteredPhysical = physical.filter((p) => !simIds.has(p.id));
     return [...filteredPhysical, ...simulators];
   }
 
   async doctorChecks(): Promise<DoctorCheckItem[]> {
+    const [xcodeRes, devicectlRes, devicectlPath, signRes, sidecarResult] = await Promise.all([
+      execCommand("xcodebuild", ["-version"], { timeoutMs: 6_000 }),
+      execCommand("xcrun", ["devicectl", "--help"], { timeoutMs: 5_000 }),
+      execCommand("xcrun", ["-f", "devicectl"], { timeoutMs: 4_000 }),
+      execCommand("security", ["find-identity", "-v", "-p", "codesigning"], { timeoutMs: 5_000 }),
+      this.sidecar
+        .getCapabilities(true)
+        .then((caps) => ({ ok: true as const, caps }))
+        .catch((err) => ({ ok: false as const, err })),
+    ]);
+
     const checks: DoctorCheckItem[] = [];
 
-    const xcodeRes = await execCommand("xcodebuild", ["-version"], { timeoutMs: 10_000 });
     if (xcodeRes.exitCode === 0) {
       checks.push({
         id: "ios.xcode",
@@ -246,12 +286,6 @@ export class IosDriver implements PlatformDriver {
       });
     }
 
-    const devicectlRes = await execCommand("xcrun", ["devicectl", "--help"], {
-      timeoutMs: 8_000,
-    });
-    const devicectlPath = await execCommand("xcrun", ["-f", "devicectl"], {
-      timeoutMs: 5_000,
-    });
     checks.push({
       id: "ios.devicectl",
       category: "ios",
@@ -263,11 +297,6 @@ export class IosDriver implements PlatformDriver {
           : devicectlRes.stderr.trim() || "devicectl unavailable (requires Xcode 15+)",
     });
 
-    const signRes = await execCommand(
-      "security",
-      ["find-identity", "-v", "-p", "codesigning"],
-      { timeoutMs: 8_000 },
-    );
     const certLines = signRes.stdout
       .split("\n")
       .filter((l) => l.includes("Apple Development") || l.includes("iPhone Developer"));
@@ -296,8 +325,8 @@ export class IosDriver implements PlatformDriver {
     });
 
     // Sidecar checks
-    try {
-      const caps = await this.sidecar.getCapabilities();
+    if (sidecarResult.ok) {
+      const caps = sidecarResult.caps;
       checks.push({
         id: "sidecar.python",
         category: "sidecar",
@@ -323,13 +352,13 @@ export class IosDriver implements PlatformDriver {
           ? undefined
           : this.sidecar.tunneldCommand,
       });
-    } catch (err) {
+    } else {
       checks.push({
         id: "sidecar.python",
         category: "sidecar",
         name: "iOS Python Sidecar",
         status: "error",
-        detail: err instanceof Error ? err.message : String(err),
+        detail: sidecarResult.err instanceof Error ? sidecarResult.err.message : String(sidecarResult.err),
         fixCommand: this.sidecar.syncCommand,
       });
     }

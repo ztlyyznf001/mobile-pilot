@@ -23,6 +23,8 @@ export class IosSidecarClient extends EventEmitter {
   private readonly sidecarDir: string;
   private readonly dataVenvDir?: string;
   private lastStderr: string[] = [];
+  private capsCache: { value: SidecarCapabilities; expiresAt: number } | null = null;
+  private capsInFlight: Promise<SidecarCapabilities> | null = null;
 
   constructor(pluginRoot: string, dataDir?: string) {
     super();
@@ -201,8 +203,23 @@ export class IosSidecarClient extends EventEmitter {
     });
   }
 
-  async getCapabilities(): Promise<SidecarCapabilities> {
-    return this.call<SidecarCapabilities>("capabilities", {}, 8_000);
+  async getCapabilities(forceRefresh = false): Promise<SidecarCapabilities> {
+    if (!forceRefresh && this.capsCache && Date.now() < this.capsCache.expiresAt) {
+      return this.capsCache.value;
+    }
+    if (this.capsInFlight) {
+      return this.capsInFlight;
+    }
+    const task = this.call<SidecarCapabilities>("capabilities", {}, 5_000)
+      .then((caps) => {
+        this.capsCache = { value: caps, expiresAt: Date.now() + 5_000 };
+        return caps;
+      })
+      .finally(() => {
+        this.capsInFlight = null;
+      });
+    this.capsInFlight = task;
+    return task;
   }
 
   async checkTunnel(tunneldUrl?: string): Promise<{

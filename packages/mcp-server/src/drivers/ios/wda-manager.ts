@@ -25,6 +25,10 @@ export class WdaManager {
   private readonly derivedDir: string;
   private readonly srcDir: string;
   private readonly sessions = new Map<string, ManagedWdaProcess>();
+  private readonly statusCache = new Map<
+    string,
+    { ready: boolean; baseUrl: string; osVersion?: string; expiresAt: number }
+  >();
 
   constructor(
     private readonly dataDir: string,
@@ -134,23 +138,52 @@ export class WdaManager {
     return `http://127.0.0.1:${port}`;
   }
 
-  async checkStatus(device: MobileDevice): Promise<{ ready: boolean; baseUrl: string; osVersion?: string }> {
+  invalidateStatus(deviceId?: string): void {
+    if (deviceId) {
+      this.statusCache.delete(deviceId);
+    } else {
+      this.statusCache.clear();
+    }
+  }
+
+  async checkStatus(
+    device: MobileDevice,
+    forceRefresh = false,
+  ): Promise<{ ready: boolean; baseUrl: string; osVersion?: string }> {
     const baseUrl = this.getBaseUrl(device);
+    if (!forceRefresh) {
+      const cached = this.statusCache.get(device.id);
+      if (cached && cached.baseUrl === baseUrl && Date.now() < cached.expiresAt) {
+        return { ready: cached.ready, baseUrl: cached.baseUrl, osVersion: cached.osVersion };
+      }
+    }
     try {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 2_000);
+      const timer = setTimeout(() => controller.abort(), 500);
       const res = await fetch(`${baseUrl}/status`, { signal: controller.signal });
       clearTimeout(timer);
-      if (!res.ok) return { ready: false, baseUrl };
+      if (!res.ok) {
+        this.statusCache.set(device.id, { ready: false, baseUrl, expiresAt: Date.now() + 2_000 });
+        return { ready: false, baseUrl };
+      }
       const body = (await res.json()) as {
         value?: { ready?: boolean; os?: { version?: string } };
       };
-      return {
-        ready: body.value?.ready !== false,
+      const ready = body.value?.ready !== false;
+      const osVersion = body.value?.os?.version;
+      this.statusCache.set(device.id, {
+        ready,
         baseUrl,
-        osVersion: body.value?.os?.version,
+        osVersion,
+        expiresAt: Date.now() + (ready ? 5_000 : 2_000),
+      });
+      return {
+        ready,
+        baseUrl,
+        osVersion,
       };
     } catch {
+      this.statusCache.set(device.id, { ready: false, baseUrl, expiresAt: Date.now() + 2_000 });
       return { ready: false, baseUrl };
     }
   }
@@ -163,7 +196,8 @@ export class WdaManager {
     device: MobileDevice,
     overrides?: { wdaProjectPath?: string; teamId?: string; port?: number },
   ): Promise<{ ready: boolean; baseUrl: string; message: string }> {
-    const current = await this.checkStatus(device);
+    this.invalidateStatus(device.id);
+    const current = await this.checkStatus(device, true);
     if (current.ready) {
       return { ready: true, baseUrl: current.baseUrl, message: `Connected to running WDA at ${current.baseUrl}` };
     }
@@ -281,7 +315,7 @@ export class WdaManager {
     // Wait up to 20s for /status ready
     const deadline = Date.now() + 20_000;
     while (Date.now() < deadline) {
-      const status = await this.checkStatus(device);
+      const status = await this.checkStatus(device, true);
       if (status.ready) {
         return { ready: true, baseUrl, message: `Started managed WDA at ${baseUrl}` };
       }
@@ -314,9 +348,13 @@ export class WdaManager {
       });
       const json = (await res.json()) as { value?: T; sessionId?: string };
       if (!res.ok) {
+        this.invalidateStatus(device.id);
         throw new Error(`WDA HTTP ${res.status}: ${JSON.stringify(json).slice(0, 400)}`);
       }
       return (json.value ?? json) as T;
+    } catch (err) {
+      this.invalidateStatus(device.id);
+      throw err;
     } finally {
       clearTimeout(timer);
     }

@@ -28,33 +28,47 @@ describe("SomAnnotator", () => {
       fs.writeFileSync(inPng, Buffer.from(TINY_PNG_B64, "base64"));
 
       const annotator = new SomAnnotator(dir);
-      const res = await annotator.annotate({
-        inputPngPath: inPng,
-        outputJpgPath: outJpg,
-        coordWidth: 393,
-        coordHeight: 852,
-        elements: [
-          {
-            id: 1,
-            role: "Button",
-            text: "OK",
-            bounds: { x: 20, y: 40, width: 100, height: 44 },
-            center: { x: 70, y: 62 },
-            clickable: true,
-            enabled: true,
-            depth: 1,
-          },
-        ],
-      });
+      try {
+        const res = await annotator.annotate({
+          inputPngPath: inPng,
+          outputJpgPath: outJpg,
+          coordWidth: 393,
+          coordHeight: 852,
+          elements: [
+            {
+              id: 1,
+              role: "Button",
+              text: "OK",
+              bounds: { x: 20, y: 40, width: 100, height: 44 },
+              center: { x: 70, y: 62 },
+              clickable: true,
+              enabled: true,
+              depth: 1,
+            },
+          ],
+        });
 
-      expect(res.success).toBe(true);
-      expect(res.mimeType).toBe("image/jpeg");
-      expect(fs.existsSync(outJpg)).toBe(true);
-      const buf = fs.readFileSync(outJpg);
-      // JPEG magic bytes FF D8 FF
-      expect(buf[0]).toBe(0xff);
-      expect(buf[1]).toBe(0xd8);
-      expect(buf[2]).toBe(0xff);
+        expect(res.success).toBe(true);
+        expect(res.mimeType).toBe("image/jpeg");
+        expect(fs.existsSync(outJpg)).toBe(true);
+        const buf = fs.readFileSync(outJpg);
+        // JPEG magic bytes FF D8 FF
+        expect(buf[0]).toBe(0xff);
+        expect(buf[1]).toBe(0xd8);
+        expect(buf[2]).toBe(0xff);
+
+        // Second warm call hits resident daemon fast thumbnail path without disk output
+        const res2 = await annotator.annotate({
+          inputPngPath: inPng,
+          elements: [],
+          maxDimension: 640,
+        });
+        expect(res2.success).toBe(true);
+        expect(res2.mimeType).toBe("image/jpeg");
+        expect(res2.base64?.length).toBeGreaterThan(20);
+      } finally {
+        annotator.dispose();
+      }
     },
     45_000,
   );

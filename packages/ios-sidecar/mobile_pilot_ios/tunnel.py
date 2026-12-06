@@ -27,7 +27,7 @@ def get_pymobiledevice3_version() -> str | None:
             return None
 
 
-def probe_tunneld(tunneld_url: str = DEFAULT_TUNNELD_URL, timeout: float = 1.5) -> tuple[bool, list[dict[str, Any]]]:
+def probe_tunneld(tunneld_url: str = DEFAULT_TUNNELD_URL, timeout: float = 0.25) -> tuple[bool, list[dict[str, Any]]]:
     """Probe local pymobiledevice3 tunneld HTTP endpoint for active iOS 17+ RSD tunnels."""
     try:
         req = urllib.request.Request(f"{tunneld_url.rstrip('/')}/", method="GET")

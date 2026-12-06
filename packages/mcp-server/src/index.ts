@@ -71,6 +71,7 @@ async function main(): Promise<void> {
   const registry = new DeviceRegistry(iosDriver, androidDriver);
   const logHub = new LogHub(sidecar);
   const som = new SomAnnotator(dataDir);
+  som.prewarm();
   const ui = new UiAutomationService(registry, wda, androidUi, som, dataDir, logHub);
   const crashInspector = new CrashInspector(sidecar, logHub, dataDir);
   const sandboxInspector = new SandboxInspector(dataDir);
@@ -91,6 +92,7 @@ async function main(): Promise<void> {
     logHub,
     sidecar,
     wda,
+    som,
     dataDir,
   });
 
@@ -141,6 +143,7 @@ async function main(): Promise<void> {
     await netProxy.stop().catch(() => {});
     androidWebView.dispose();
     await logHub.dispose().catch(() => {});
+    som.dispose();
     wda.dispose();
     sidecar.dispose();
   };
@@ -153,6 +156,7 @@ async function main(): Promise<void> {
   });
   process.on("exit", () => {
     androidWebView.dispose();
+    som.dispose();
     wda.dispose();
     sidecar.dispose();
   });

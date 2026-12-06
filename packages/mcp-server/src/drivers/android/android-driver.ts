@@ -40,20 +40,48 @@ function mapAdbState(raw: string): DeviceState {
 
 export class AndroidDriver implements PlatformDriver {
   readonly platform = "android" as const;
+  private readonly staticPropsCache = new Map<
+    string,
+    { model?: string; osVersion?: string; abi?: string }
+  >();
 
-  private async getProp(serial: string, prop: string): Promise<string | undefined> {
-    const res = await execCommand("adb", ["-s", serial, "shell", "getprop", prop], {
-      timeoutMs: 5_000,
-    });
-    const val = res.exitCode === 0 ? res.stdout.trim() : "";
-    return val || undefined;
+  private async getDeviceStaticProps(
+    serial: string,
+    fallbackModel?: string,
+  ): Promise<{ model?: string; osVersion?: string; abi?: string }> {
+    const cached = this.staticPropsCache.get(serial);
+    if (cached) return cached;
+
+    // Fetch all 4 props in a single adb shell round-trip instead of 4 separate spawns
+    const res = await execCommand(
+      "adb",
+      [
+        "-s",
+        serial,
+        "shell",
+        "printf '%s\\n%s\\n%s\\n%s\\n' \"$(getprop ro.product.marketname)\" \"$(getprop ro.product.model)\" \"$(getprop ro.build.version.release)\" \"$(getprop ro.product.cpu.abi)\"",
+      ],
+      { timeoutMs: 5_000 },
+    );
+    const [marketName, propModel, release, cpuAbi] = (res.exitCode === 0 ? res.stdout : "")
+      .split(/\r?\n/)
+      .map((s) => s.trim());
+    const props = {
+      model: marketName || propModel || fallbackModel,
+      osVersion: release ? `Android ${release}` : undefined,
+      abi: cpuAbi || undefined,
+    };
+    if (res.exitCode === 0) {
+      this.staticPropsCache.set(serial, props);
+    }
+    return props;
   }
 
   async listDevices(): Promise<MobileDevice[]> {
     const adb = resolveExecutable("adb");
     if (!adb) return [];
 
-    const res = await execCommand(adb, ["devices", "-l"], { timeoutMs: 10_000 });
+    const res = await execCommand(adb, ["devices", "-l"], { timeoutMs: 5_000 });
     if (res.exitCode !== 0) return [];
 
     const lines = res.stdout
@@ -83,15 +111,10 @@ export class AndroidDriver implements PlatformDriver {
         let abi: string | undefined;
 
         if (state === "connected") {
-          const [marketName, propModel, release, cpuAbi] = await Promise.all([
-            this.getProp(serial, "ro.product.marketname"),
-            model ? Promise.resolve(model) : this.getProp(serial, "ro.product.model"),
-            this.getProp(serial, "ro.build.version.release"),
-            this.getProp(serial, "ro.product.cpu.abi"),
-          ]);
-          model = marketName || propModel || model;
-          osVersion = release ? `Android ${release}` : undefined;
-          abi = cpuAbi;
+          const props = await this.getDeviceStaticProps(serial, model);
+          model = props.model || model;
+          osVersion = props.osVersion;
+          abi = props.abi;
         }
 
         const degradedReasons: string[] = [];
@@ -133,8 +156,15 @@ export class AndroidDriver implements PlatformDriver {
   async doctorChecks(): Promise<DoctorCheckItem[]> {
     const checks: DoctorCheckItem[] = [];
     const adb = resolveExecutable("adb");
+    const scrcpy = resolveExecutable("scrcpy");
+    const java = resolveExecutable("java");
 
-    if (!adb) {
+    const [adbVer, javaVer] = await Promise.all([
+      adb ? execCommand(adb, ["version"], { timeoutMs: 4_000 }) : Promise.resolve(null),
+      java ? execCommand(java, ["-version"], { timeoutMs: 4_000 }) : Promise.resolve(null),
+    ]);
+
+    if (!adb || !adbVer) {
       checks.push({
         id: "android.adb",
         category: "android",
@@ -144,20 +174,18 @@ export class AndroidDriver implements PlatformDriver {
         fixCommand: "brew install android-platform-tools",
       });
     } else {
-      const ver = await execCommand(adb, ["version"], { timeoutMs: 5_000 });
       checks.push({
         id: "android.adb",
         category: "android",
         name: "Android Debug Bridge (adb)",
-        status: ver.exitCode === 0 ? "ok" : "error",
+        status: adbVer.exitCode === 0 ? "ok" : "error",
         detail:
-          ver.exitCode === 0
-            ? `${ver.stdout.split("\n")[0]?.trim()} (${adb})`
-            : ver.stderr.trim(),
+          adbVer.exitCode === 0
+            ? `${adbVer.stdout.split("\n")[0]?.trim()} (${adb})`
+            : adbVer.stderr.trim(),
       });
     }
 
-    const scrcpy = resolveExecutable("scrcpy");
     checks.push({
       id: "android.scrcpy",
       category: "android",
@@ -167,15 +195,13 @@ export class AndroidDriver implements PlatformDriver {
       fixCommand: scrcpy ? undefined : "brew install scrcpy",
     });
 
-    const java = resolveExecutable("java");
-    if (java) {
-      const jver = await execCommand(java, ["-version"], { timeoutMs: 5_000 });
-      const firstLine = (jver.stderr || jver.stdout).split("\n")[0]?.trim() ?? "available";
+    if (java && javaVer) {
+      const firstLine = (javaVer.stderr || javaVer.stdout).split("\n")[0]?.trim() ?? "available";
       checks.push({
         id: "android.java",
         category: "android",
         name: "JDK (Gradle builds)",
-        status: jver.exitCode === 0 ? "ok" : "warn",
+        status: javaVer.exitCode === 0 ? "ok" : "warn",
         detail: firstLine,
       });
     } else {

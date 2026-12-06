@@ -6,6 +6,19 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
+// Process-lifetime memoization caches to avoid repeated synchronous fs.existsSync/statSync storms
+let cachedBasePathKey: string | null = null;
+let cachedMergedPath: string | null = null;
+let cachedJavaHome: string | undefined | null = null;
+const executableCache = new Map<string, string | null>();
+
+export function clearEnvCaches(): void {
+  cachedBasePathKey = null;
+  cachedMergedPath = null;
+  cachedJavaHome = null;
+  executableCache.clear();
+}
+
 export interface ExecResult {
   stdout: string;
   stderr: string;
@@ -26,75 +39,93 @@ export interface ExecOptions {
  * Homebrew, Android SDK, and user tool directories are often missing.
  */
 export function buildEnrichedEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const home = os.homedir();
   const basePath = process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin";
   const androidRoot =
     process.env.ANDROID_HOME ||
     process.env.ANDROID_SDK_ROOT ||
-    path.join(home, "Library", "Android", "sdk");
+    path.join(os.homedir(), "Library", "Android", "sdk");
+  const cacheKey = `${basePath}\0${androidRoot}\0${process.env.JAVA_HOME ?? ""}`;
 
-  const candidates = [
-    "/opt/homebrew/bin",
-    "/opt/homebrew/sbin",
-    "/opt/homebrew/opt/openjdk/bin",
-    "/opt/homebrew/opt/openjdk@17/bin",
-    "/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin",
-    "/usr/local/bin",
-    path.join(home, ".local", "bin"),
-    path.join(home, ".volta", "bin"),
-    path.join(androidRoot, "platform-tools"),
-    path.join(androidRoot, "emulator"),
-    path.join(androidRoot, "cmdline-tools", "latest", "bin"),
-  ];
+  if (cachedBasePathKey !== cacheKey || cachedMergedPath === null) {
+    const home = os.homedir();
+    const candidates = [
+      "/opt/homebrew/bin",
+      "/opt/homebrew/sbin",
+      "/opt/homebrew/opt/openjdk/bin",
+      "/opt/homebrew/opt/openjdk@17/bin",
+      "/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin",
+      "/usr/local/bin",
+      path.join(home, ".local", "bin"),
+      path.join(home, ".volta", "bin"),
+      path.join(androidRoot, "platform-tools"),
+      path.join(androidRoot, "emulator"),
+      path.join(androidRoot, "cmdline-tools", "latest", "bin"),
+    ];
 
-  const existingSegments = basePath.split(path.delimiter).filter(Boolean);
-  const merged = [...existingSegments];
-  for (const dir of candidates) {
-    if (!merged.includes(dir) && fs.existsSync(dir)) {
-      merged.unshift(dir);
+    const existingSegments = basePath.split(path.delimiter).filter(Boolean);
+    const merged = [...existingSegments];
+    for (const dir of candidates) {
+      if (!merged.includes(dir) && fs.existsSync(dir)) {
+        merged.unshift(dir);
+      }
     }
-  }
 
-  let javaHome = process.env.JAVA_HOME;
-  if (!javaHome) {
-    const jbrHome = "/Applications/Android Studio.app/Contents/jbr/Contents/Home";
-    if (fs.existsSync(jbrHome)) {
-      javaHome = jbrHome;
+    let javaHome = process.env.JAVA_HOME;
+    if (!javaHome) {
+      const jbrHome = "/Applications/Android Studio.app/Contents/jbr/Contents/Home";
+      if (fs.existsSync(jbrHome)) {
+        javaHome = jbrHome;
+      }
     }
+
+    cachedBasePathKey = cacheKey;
+    cachedMergedPath = merged.join(path.delimiter);
+    cachedJavaHome = javaHome;
   }
 
   return {
     ...process.env,
-    ...(javaHome ? { JAVA_HOME: javaHome } : {}),
+    ...(cachedJavaHome ? { JAVA_HOME: cachedJavaHome } : {}),
     ...extra,
-    PATH: merged.join(path.delimiter),
+    PATH: extra?.PATH ?? cachedMergedPath,
   };
 }
 
 export function resolveExecutable(name: string, env?: NodeJS.ProcessEnv): string | null {
   if (name.includes(path.sep)) {
+    const cached = executableCache.get(name);
+    if (cached !== undefined) return cached;
     try {
       fs.accessSync(name, fs.constants.X_OK);
+      executableCache.set(name, name);
       return name;
     } catch {
+      executableCache.set(name, null);
       return null;
     }
   }
 
   const effectiveEnv = env ?? buildEnrichedEnv();
-  const pathDirs = (effectiveEnv.PATH ?? "").split(path.delimiter).filter(Boolean);
+  const pathVal = effectiveEnv.PATH ?? "";
+  const cacheKey = `${name}\0${pathVal}`;
+  const cached = executableCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  const pathDirs = pathVal.split(path.delimiter).filter(Boolean);
   for (const dir of pathDirs) {
     const candidate = path.join(dir, name);
     try {
       const stat = fs.statSync(candidate);
       if (stat.isFile()) {
         fs.accessSync(candidate, fs.constants.X_OK);
+        executableCache.set(cacheKey, candidate);
         return candidate;
       }
     } catch {
       // continue searching
     }
   }
+  executableCache.set(cacheKey, null);
   return null;
 }
 

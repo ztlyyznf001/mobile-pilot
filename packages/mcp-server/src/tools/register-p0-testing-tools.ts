@@ -55,7 +55,11 @@ export function registerP0TestingTools(server: McpServer, ctx: P0TestingToolCont
     async ({ platform, deviceId, timeoutMs, stableFrames, ignoreSpinners }) => {
       try {
         const device = await ctx.registry.resolveDevice({ deviceId, platform });
-        const res = await ctx.ui.waitIdle(device, { timeoutMs, stableFrames, ignoreSpinners });
+        const { lastSnapshot: _unused, ...res } = await ctx.ui.waitIdle(device, {
+          timeoutMs,
+          stableFrames,
+          ignoreSpinners,
+        });
         return jsonText(res);
       } catch (err) {
         return errorResult(`ui_wait_idle failed: ${err instanceof Error ? err.message : String(err)}`);

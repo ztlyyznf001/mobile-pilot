@@ -30,6 +30,8 @@ function escapeAdbInputText(text: string): string {
 
 export class AndroidUiDriver {
   private readonly helperPort: number;
+  private readonly helperCache = new Map<string, { active: boolean; baseUrl: string; expiresAt: number }>();
+  private readonly screenSizeCache = new Map<string, { width?: number; height?: number; expiresAt: number }>();
 
   constructor() {
     this.helperPort = Number(process.env.MOBILE_PILOT_ANDROID_HELPER_PORT || 6790);
@@ -37,37 +39,49 @@ export class AndroidUiDriver {
 
   /**
    * Probes whether an on-device UiAutomator2 HTTP server is active and reachable on localhost.
+   * Results are cached for 30s per device to avoid repeated adb forward + timeout overhead.
    */
-  async probeHelper(device: MobileDevice): Promise<{ active: boolean; baseUrl: string }> {
+  async probeHelper(device: MobileDevice, forceRefresh = false): Promise<{ active: boolean; baseUrl: string }> {
     const baseUrl = `http://127.0.0.1:${this.helperPort}`;
-    // Ensure port forward is attempted lazily if a helper is installed
+    if (!forceRefresh) {
+      const cached = this.helperCache.get(device.id);
+      if (cached && Date.now() < cached.expiresAt) {
+        return { active: cached.active, baseUrl: cached.baseUrl };
+      }
+    }
     try {
       const controller = new AbortController();
-      const t = setTimeout(() => controller.abort(), 800);
+      const t = setTimeout(() => controller.abort(), 300);
       const res = await fetch(`${baseUrl}/status`, { signal: controller.signal });
       clearTimeout(t);
-      if (res.ok) return { active: true, baseUrl };
+      if (res.ok) {
+        this.helperCache.set(device.id, { active: true, baseUrl, expiresAt: Date.now() + 30_000 });
+        return { active: true, baseUrl };
+      }
     } catch {
-      // Try forwarding tcp:6790 -> tcp:6790 once
       const fwd = await execCommand("adb", [
         "-s",
         device.id,
         "forward",
         `tcp:${this.helperPort}`,
         `tcp:${this.helperPort}`,
-      ], { timeoutMs: 3_000 });
+      ], { timeoutMs: 2_000 });
       if (fwd.exitCode === 0) {
         try {
           const controller = new AbortController();
-          const t = setTimeout(() => controller.abort(), 800);
+          const t = setTimeout(() => controller.abort(), 300);
           const res = await fetch(`${baseUrl}/status`, { signal: controller.signal });
           clearTimeout(t);
-          if (res.ok) return { active: true, baseUrl };
+          if (res.ok) {
+            this.helperCache.set(device.id, { active: true, baseUrl, expiresAt: Date.now() + 30_000 });
+            return { active: true, baseUrl };
+          }
         } catch {
           // Helper not running on device
         }
       }
     }
+    this.helperCache.set(device.id, { active: false, baseUrl, expiresAt: Date.now() + 30_000 });
     return { active: false, baseUrl };
   }
 
@@ -90,16 +104,24 @@ export class AndroidUiDriver {
   }
 
   async getScreenSize(device: MobileDevice): Promise<{ width?: number; height?: number }> {
+    const cached = this.screenSizeCache.get(device.id);
+    if (cached && Date.now() < cached.expiresAt) {
+      return { width: cached.width, height: cached.height };
+    }
     const res = await execCommand("adb", ["-s", device.id, "shell", "wm", "size"], {
-      timeoutMs: 5_000,
+      timeoutMs: 4_000,
     });
     const override = res.stdout.match(/Override size:\s*(\d+)x(\d+)/i);
     if (override?.[1] && override[2]) {
-      return { width: Number(override[1]), height: Number(override[2]) };
+      const size = { width: Number(override[1]), height: Number(override[2]) };
+      this.screenSizeCache.set(device.id, { ...size, expiresAt: Date.now() + 60_000 });
+      return size;
     }
     const physical = res.stdout.match(/Physical size:\s*(\d+)x(\d+)/i);
     if (physical?.[1] && physical[2]) {
-      return { width: Number(physical[1]), height: Number(physical[2]) };
+      const size = { width: Number(physical[1]), height: Number(physical[2]) };
+      this.screenSizeCache.set(device.id, { ...size, expiresAt: Date.now() + 60_000 });
+      return size;
     }
     return {};
   }
@@ -117,32 +139,27 @@ export class AndroidUiDriver {
           }
         }
       } catch {
-        // Fall through to adb baseline
+        this.helperCache.delete(device.id);
       }
     }
 
-    // Layer 1: zero-install adb uiautomator dump (--compressed first, retry uncompressed)
+    // Layer 1: single-round-trip adb uiautomator dump + cat (--compressed first, retry uncompressed)
     const dumpPath = "/data/local/tmp/mobile_pilot_ui.xml";
     const attempts = [
-      ["-s", device.id, "shell", "uiautomator", "dump", "--compressed", dumpPath],
-      ["-s", device.id, "shell", "uiautomator", "dump", dumpPath],
+      `uiautomator dump --compressed ${dumpPath} >/dev/null 2>&1 && cat ${dumpPath}`,
+      `uiautomator dump ${dumpPath} >/dev/null 2>&1 && cat ${dumpPath}`,
     ];
 
     let lastErr = "";
-    for (const args of attempts) {
-      const dumpRes = await execCommand("adb", args, { timeoutMs: 12_000 });
-      if (dumpRes.exitCode === 0 && !dumpRes.stdout.includes("ERROR:")) {
-        const catRes = await execCommand("adb", ["-s", device.id, "exec-out", "cat", dumpPath], {
-          timeoutMs: 8_000,
-        });
-        if (catRes.exitCode === 0 && catRes.stdout.includes("<hierarchy")) {
-          return { xml: catRes.stdout, backend: "adb-uiautomator" };
-        }
-        lastErr = catRes.stderr || catRes.stdout;
-      } else {
-        lastErr = dumpRes.stderr || dumpRes.stdout;
+    for (const cmd of attempts) {
+      const res = await execCommand("adb", ["-s", device.id, "exec-out", "sh", "-c", cmd], {
+        timeoutMs: 12_000,
+      });
+      if (res.exitCode === 0 && res.stdout.includes("<hierarchy")) {
+        return { xml: res.stdout, backend: "adb-uiautomator" };
       }
-      await new Promise((r) => setTimeout(r, 350));
+      lastErr = res.stderr || res.stdout;
+      await new Promise((r) => setTimeout(r, 200));
     }
 
     throw new Error(

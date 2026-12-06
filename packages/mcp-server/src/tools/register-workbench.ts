@@ -111,7 +111,7 @@ function appJsonResult(data: Record<string, unknown>, summaryText?: string) {
 export function registerWorkbenchApp(server: McpServer, ctx: WorkbenchContext): void {
   const prefsFile = path.join(ctx.dataDir, "workbench-prefs.json");
 
-  // 1. Register ui:// self-contained HTML resource
+  // 1. Register ui:// self-contained HTML resource (with localhost MJPEG/SSE CSP allowlist for 30 FPS native video)
   server.registerResource(
     "mobile-pilot-workbench",
     WORKBENCH_RESOURCE_URI,
@@ -121,15 +121,29 @@ export function registerWorkbenchApp(server: McpServer, ctx: WorkbenchContext): 
       mimeType: "text/html;profile=mcp-app",
       _meta: { ui: { prefersBorder: false } },
     },
-    async () => ({
-      contents: [
-        {
-          uri: WORKBENCH_RESOURCE_URI,
-          mimeType: "text/html;profile=mcp-app",
-          text: readWorkbenchHtml(ctx.repoRoot),
-        },
-      ],
-    }),
+    async () => {
+      const httpInfo = await ctx.liveScreen.ensureHttpServer();
+      const uiMeta = httpInfo
+        ? {
+            prefersBorder: false,
+            csp: {
+              resourceDomains: [httpInfo.origin],
+              connectDomains: [httpInfo.origin],
+            },
+          }
+        : { prefersBorder: false };
+
+      return {
+        contents: [
+          {
+            uri: WORKBENCH_RESOURCE_URI,
+            mimeType: "text/html;profile=mcp-app",
+            text: readWorkbenchHtml(ctx.repoRoot),
+            _meta: { ui: uiMeta },
+          },
+        ],
+      };
+    },
   );
 
   // 2. Entrypoint tool (model + side pane "+" + global sidebar; must work with empty {})
@@ -288,23 +302,25 @@ export function registerWorkbenchApp(server: McpServer, ctx: WorkbenchContext): 
     },
   );
 
-  // 6. App-Only: ultra-fast live streaming frame + real-time agent/user action feed
+  // 6. App-Only: ultra-fast live streaming frame + direct MJPEG/SSE URLs + server long-poll
   server.registerTool(
     "app_live_frame",
     {
       title: "Live Device Screen Frame",
       description:
-        "Internal app-only tool powering real-time live mirroring (WDA 15 FPS MJPEG / simctl / adb screencap) with delta-hash skipping and Agent/User action overlay events.",
+        "Internal app-only tool powering real-time live mirroring (Direct 30 FPS MJPEG + SSE / zero-delay long-poll fallback) with Agent/User action overlay events.",
       inputSchema: {
         deviceId: z.string(),
         action: z.enum(["poll", "stop"]).default("poll"),
         sinceSeq: z.number().int().nonnegative().optional(),
         sinceActionSeq: z.number().int().nonnegative().optional(),
-        maxDimension: z.number().int().min(320).max(1080).default(640),
+        maxDimension: z.number().int().min(320).max(1080).optional(),
+        quality: z.enum(["smooth", "hd"]).default("smooth"),
+        waitForChangeMs: z.number().int().min(0).max(2000).optional(),
       },
       _meta: APP_ONLY_META,
     },
-    async ({ deviceId, action, sinceSeq, sinceActionSeq, maxDimension }) => {
+    async ({ deviceId, action, sinceSeq, sinceActionSeq, maxDimension, quality, waitForChangeMs }) => {
       if (action === "stop") {
         ctx.liveScreen.stop(deviceId);
         return appJsonResult({ ok: true, deviceId, stopped: true });
@@ -314,6 +330,8 @@ export function registerWorkbenchApp(server: McpServer, ctx: WorkbenchContext): 
         sinceSeq,
         sinceActionSeq,
         maxDimension,
+        quality,
+        waitForChangeMs,
       });
       return appJsonResult(live as unknown as Record<string, unknown>);
     },

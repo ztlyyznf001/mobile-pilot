@@ -31,6 +31,8 @@ interface DragState {
   startedAt: number;
 }
 
+type StreamTransport = "probing" | "direct" | "ipc";
+
 const BACKEND_LABEL: Record<string, string> = {
   "wda-mjpeg": "WDA MJPEG",
   "wda-http": "WDA HTTP",
@@ -50,6 +52,12 @@ export const ScreenPanel: React.FC<Props> = ({
 }) => {
   const [mode, setMode] = useState<"interact" | "pick">("interact");
   const [liveEnabled, setLiveEnabled] = useState(true);
+  const [quality, setQuality] = useState<"smooth" | "hd">("smooth");
+  const [transport, setTransport] = useState<StreamTransport>("probing");
+  const [streamUrl, setStreamUrl] = useState<string>("");
+  const [eventsUrl, setEventsUrl] = useState<string>("");
+  const [sseFallback, setSseFallback] = useState<boolean>(false);
+
   const [liveImageUrl, setLiveImageUrl] = useState<string | undefined>(frame?.imageDataUrl);
   const [liveCoordW, setLiveCoordW] = useState<number>(
     frame?.coordWidth ?? (device.platform === "ios" ? 393 : 1080),
@@ -74,6 +82,15 @@ export const ScreenPanel: React.FC<Props> = ({
 
   const seqRef = useRef<number>(0);
   const actionSeqRef = useRef<number>(0);
+  const localRippleSeqRef = useRef<number>(-1);
+
+  const pushActionVisual = useCallback((items: LiveActionItem[]) => {
+    if (items.length === 0) return;
+    const now = Date.now();
+    const stamped: ActiveRipple[] = items.map((a) => ({ ...a, receivedAt: now }));
+    setRipples((prev) => [...prev.slice(-10), ...stamped]);
+    setLatestAction(stamped[stamped.length - 1] ?? null);
+  }, []);
 
   // Sync element tree snapshot updates into live coordinates / image fallback
   useEffect(() => {
@@ -85,11 +102,14 @@ export const ScreenPanel: React.FC<Props> = ({
     }
   }, [frame, liveImageUrl]);
 
-  // Reset stream state when switching device
+  // Reset stream state when switching device or quality preset
   useEffect(() => {
     seqRef.current = 0;
     actionSeqRef.current = 0;
-    setLiveImageUrl(undefined);
+    setStreamUrl("");
+    setEventsUrl("");
+    setSseFallback(false);
+    setTransport("probing");
     setLiveFps(0);
     setLiveBackend("");
     setLiveError("");
@@ -98,35 +118,31 @@ export const ScreenPanel: React.FC<Props> = ({
     setSelectedEl(null);
     setLiveCoordW(device.platform === "ios" ? 393 : 1080);
     setLiveCoordH(device.platform === "ios" ? 852 : 2400);
-  }, [device.id, device.platform]);
+  }, [device.id, device.platform, quality]);
 
   // Expire visual action ripples & HUD ticker cleanly
   useEffect(() => {
     if (ripples.length === 0 && !latestAction) return;
     const timer = window.setInterval(() => {
       const now = Date.now();
-      setRipples((prev) => prev.filter((r) => now - r.receivedAt < 1300));
-      setLatestAction((prev) => (prev && now - prev.receivedAt < 3500 ? prev : null));
-    }, 250);
+      setRipples((prev) => prev.filter((r) => now - r.receivedAt < 1100));
+      setLatestAction((prev) => (prev && now - prev.receivedAt < 3200 ? prev : null));
+    }, 200);
     return () => window.clearInterval(timer);
   }, [ripples.length, latestAction]);
 
-  // Real-time adaptive live streaming loop
+  // Bootstrap stream & acquire Direct MJPEG / SSE URLs + first instant frame
   useEffect(() => {
     if (!liveEnabled || !caps.canServerTools) return;
     let cancelled = false;
-    let timerId: number | undefined;
+    let probeFallbackTimer: number | undefined;
 
-    const tick = async () => {
-      if (cancelled) return;
-      let nextDelay = 150;
+    const initStream = async () => {
       try {
         const res = await bridge.callServerTool<LiveFrameData>("app_live_frame", {
           deviceId: device.id,
           action: "poll",
-          sinceSeq: seqRef.current || undefined,
-          sinceActionSeq: actionSeqRef.current || undefined,
-          maxDimension: 640,
+          quality,
         });
         if (cancelled) return;
 
@@ -136,62 +152,197 @@ export const ScreenPanel: React.FC<Props> = ({
         setLiveFps(res.fps ?? 0);
         setWdaActive(Boolean(res.wdaActive));
 
-        if (res.ok) {
+        if (res.ok && res.imageDataUrl) {
+          seqRef.current = res.seq;
+          setLiveImageUrl(res.imageDataUrl);
           setLiveError("");
-          if (!res.unchanged && res.imageDataUrl) {
-            seqRef.current = res.seq;
-            setLiveImageUrl(res.imageDataUrl);
-          }
         } else if (res.error) {
           setLiveError(res.error);
         }
 
-        if (res.recentActions && res.recentActions.length > 0) {
-          actionSeqRef.current = res.lastActionSeq;
-          const now = Date.now();
-          const stamped: ActiveRipple[] = res.recentActions.map((a) => ({ ...a, receivedAt: now }));
-          setRipples((prev) => [...prev.slice(-8), ...stamped]);
-          setLatestAction(stamped[stamped.length - 1] ?? null);
-        } else if (res.lastActionSeq > actionSeqRef.current) {
+        if (res.lastActionSeq > actionSeqRef.current) {
           actionSeqRef.current = res.lastActionSeq;
         }
 
-        // Adapt polling pace to active stream backend and visibility
-        if (document.hidden) {
-          nextDelay = 1000;
-        } else if (res.backend === "wda-mjpeg") {
-          nextDelay = 65; // ~15 FPS smooth real-time video
-        } else if (res.backend === "wda-http") {
-          nextDelay = 90;
-        } else if (res.backend?.startsWith("adb")) {
-          nextDelay = 100;
+        if (res.streamUrl) {
+          setStreamUrl(res.streamUrl);
+          setEventsUrl(res.eventsUrl ?? "");
+          // If direct localhost MJPEG image fails to connect within 1.8s (e.g., strict host CSP), switch to Turbo IPC
+          probeFallbackTimer = window.setTimeout(() => {
+            setTransport((prev) => (prev === "probing" ? "ipc" : prev));
+          }, 1800);
         } else {
-          nextDelay = 160;
+          setTransport("ipc");
         }
       } catch (err) {
         if (!cancelled) {
           setLiveError(err instanceof Error ? err.message : String(err));
-          nextDelay = 800;
+          setTransport("ipc");
         }
-      }
-
-      if (!cancelled) {
-        timerId = window.setTimeout(() => void tick(), nextDelay);
       }
     };
 
-    void tick();
+    void initStream();
 
     return () => {
       cancelled = true;
-      if (timerId !== undefined) window.clearTimeout(timerId);
+      if (probeFallbackTimer !== undefined) window.clearTimeout(probeFallbackTimer);
       void bridge
         .callServerTool("app_live_frame", { deviceId: device.id, action: "stop" })
         .catch(() => {});
     };
-  }, [liveEnabled, caps.canServerTools, bridge, device.id]);
+  }, [liveEnabled, caps.canServerTools, bridge, device.id, quality]);
 
-  // Switch to Pick Element mode -> fetch clickable UI element boxes on demand
+  // Direct Mode: SSE EventSource for 0ms Agent/User ripples + live FPS metadata
+  useEffect(() => {
+    if (!liveEnabled || transport !== "direct" || !eventsUrl) return;
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource(eventsUrl);
+      es.onopen = () => setSseFallback(false);
+      es.onerror = () => {
+        setSseFallback(true);
+      };
+      es.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data) as
+            | {
+                type: "meta";
+                backend?: string;
+                fps?: number;
+                wdaActive?: boolean;
+                coordWidth?: number;
+                coordHeight?: number;
+                error?: string;
+              }
+            | { type: "action"; event: LiveActionItem };
+
+          if (msg.type === "meta") {
+            if (msg.backend) setLiveBackend(msg.backend);
+            if (typeof msg.fps === "number") setLiveFps(msg.fps);
+            if (typeof msg.wdaActive === "boolean") setWdaActive(msg.wdaActive);
+            if (msg.coordWidth) setLiveCoordW(msg.coordWidth);
+            if (msg.coordHeight) setLiveCoordH(msg.coordHeight);
+            if (msg.error) setLiveError(msg.error);
+            else setLiveError("");
+          } else if (msg.type === "action" && msg.event) {
+            if (msg.event.seq > actionSeqRef.current) {
+              actionSeqRef.current = msg.event.seq;
+              pushActionVisual([msg.event]);
+            }
+          }
+        } catch {
+          // ignore malformed SSE line
+        }
+      };
+    } catch {
+      // ignore if EventSource unavailable
+    }
+    return () => {
+      es?.close();
+    };
+  }, [liveEnabled, transport, eventsUrl, pushActionVisual]);
+
+  // If Direct MJPEG <img> works but SSE EventSource is blocked by host CSP, lightly long-poll actions/FPS only
+  useEffect(() => {
+    if (!liveEnabled || transport !== "direct" || !sseFallback || !caps.canServerTools) return;
+    let cancelled = false;
+    const loop = async () => {
+      while (!cancelled) {
+        try {
+          const res = await bridge.callServerTool<LiveFrameData>("app_live_frame", {
+            deviceId: device.id,
+            action: "poll",
+            sinceSeq: seqRef.current || 1,
+            sinceActionSeq: actionSeqRef.current || undefined,
+            quality,
+            waitForChangeMs: 1200,
+          });
+          if (cancelled) return;
+          if (res.seq) seqRef.current = res.seq;
+          if (res.backend) setLiveBackend(res.backend);
+          setLiveFps(res.fps ?? 0);
+          setWdaActive(Boolean(res.wdaActive));
+          if (res.recentActions?.length) {
+            actionSeqRef.current = res.lastActionSeq;
+            pushActionVisual(res.recentActions);
+          }
+        } catch {
+          await new Promise((r) => setTimeout(r, 800));
+        }
+      }
+    };
+    void loop();
+    return () => {
+      cancelled = true;
+    };
+  }, [liveEnabled, transport, sseFallback, caps.canServerTools, bridge, device.id, quality, pushActionVisual]);
+
+  // Turbo Long-Poll IPC Fallback: 0ms sleep + server-side waitForChangeMs wakeup (zero jitter!)
+  useEffect(() => {
+    if (!liveEnabled || !caps.canServerTools || transport !== "ipc") return;
+    let cancelled = false;
+    let retryTimer: number | undefined;
+
+    const loop = async () => {
+      while (!cancelled) {
+        if (document.hidden) {
+          await new Promise((r) => {
+            retryTimer = window.setTimeout(r, 800);
+          });
+          continue;
+        }
+        try {
+          const res = await bridge.callServerTool<LiveFrameData>("app_live_frame", {
+            deviceId: device.id,
+            action: "poll",
+            sinceSeq: seqRef.current || undefined,
+            sinceActionSeq: actionSeqRef.current || undefined,
+            quality,
+            waitForChangeMs: 1200,
+          });
+          if (cancelled) return;
+
+          if (res.coordWidth) setLiveCoordW(res.coordWidth);
+          if (res.coordHeight) setLiveCoordH(res.coordHeight);
+          setLiveBackend(res.backend ?? "");
+          setLiveFps(res.fps ?? 0);
+          setWdaActive(Boolean(res.wdaActive));
+
+          if (res.ok) {
+            setLiveError("");
+            if (!res.unchanged && res.imageDataUrl) {
+              seqRef.current = res.seq;
+              setLiveImageUrl(res.imageDataUrl);
+            }
+          } else if (res.error) {
+            setLiveError(res.error);
+          }
+
+          if (res.recentActions && res.recentActions.length > 0) {
+            actionSeqRef.current = res.lastActionSeq;
+            pushActionVisual(res.recentActions);
+          } else if (res.lastActionSeq > actionSeqRef.current) {
+            actionSeqRef.current = res.lastActionSeq;
+          }
+        } catch (err) {
+          if (cancelled) return;
+          setLiveError(err instanceof Error ? err.message : String(err));
+          await new Promise((r) => {
+            retryTimer = window.setTimeout(r, 500);
+          });
+        }
+      }
+    };
+
+    void loop();
+
+    return () => {
+      cancelled = true;
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+    };
+  }, [liveEnabled, caps.canServerTools, transport, bridge, device.id, quality, pushActionVisual]);
+
   const handleSelectMode = useCallback(
     (nextMode: "interact" | "pick") => {
       setMode(nextMode);
@@ -212,7 +363,7 @@ export const ScreenPanel: React.FC<Props> = ({
   };
 
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (mode !== "interact" || busy) return;
+    if (mode !== "interact") return;
     if (e.button !== 0) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     const pt = toDeviceCoords(e);
@@ -245,11 +396,26 @@ export const ScreenPanel: React.FC<Props> = ({
     const dist = Math.hypot(endPt.x - startX, endPt.y - startY);
     setDrag(null);
 
-    setBusy(true);
+    // 0ms optimistic visual touch feedback in sidebar
+    const isSwipe = dist > 14;
+    const isLong = !isSwipe && elapsed >= 550;
+    pushActionVisual([
+      {
+        seq: localRippleSeqRef.current--,
+        deviceId: device.id,
+        actor: "user",
+        action: isSwipe ? "swipe" : isLong ? "long_press" : "tap",
+        x: startX,
+        y: startY,
+        ...(isSwipe ? { endX: endPt.x, endY: endPt.y } : {}),
+        timestamp: Date.now(),
+      },
+    ]);
+
     try {
       let res: { success?: boolean; message?: string };
-      if (dist > 14) {
-        const dur = Math.min(Math.max(elapsed, 160), 650);
+      if (isSwipe) {
+        const dur = Math.min(Math.max(elapsed, 150), 600);
         res = await bridge.callServerTool<{ success?: boolean; message?: string }>("app_action", {
           kind: "swipe",
           deviceId: device.id,
@@ -259,7 +425,7 @@ export const ScreenPanel: React.FC<Props> = ({
           endY: endPt.y,
           durationMs: dur,
         });
-      } else if (elapsed >= 550) {
+      } else if (isLong) {
         res = await bridge.callServerTool<{ success?: boolean; message?: string }>("app_action", {
           kind: "long_press",
           deviceId: device.id,
@@ -282,8 +448,8 @@ export const ScreenPanel: React.FC<Props> = ({
         await new Promise((r) => setTimeout(r, 250));
         await onRefreshFrame();
       }
-    } finally {
-      setBusy(false);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -308,13 +474,13 @@ export const ScreenPanel: React.FC<Props> = ({
 
   const handleBootstrapWda = async () => {
     setBootstrappingWda(true);
-    onNotify("Starting iOS WebDriverAgent (unlocks 15 FPS MJPEG stream + direct touch)...");
+    onNotify("Starting iOS WebDriverAgent (unlocks 30 FPS direct MJPEG video + direct touch)...");
     try {
       const res = await bridge.callServerTool<{ success?: boolean; message?: string }>("app_action", {
         kind: "ios_wda_bootstrap",
         deviceId: device.id,
       });
-      onNotify(res.message ?? (res.success ? "WDA ready — upgrading to 15 FPS stream!" : "WDA start failed"));
+      onNotify(res.message ?? (res.success ? "WDA ready — upgrading to 30 FPS stream!" : "WDA start failed"));
       if (res.success) {
         setWdaActive(true);
       }
@@ -352,9 +518,11 @@ export const ScreenPanel: React.FC<Props> = ({
     onNotify(ok ? "Sent element details to Agent" : "Messaging unavailable on this view");
   };
 
-  const displayImage = liveImageUrl ?? frame?.imageDataUrl;
-  const isFastStream = liveBackend === "wda-mjpeg" || liveBackend === "wda-http";
+  const useDirectImg = liveEnabled && Boolean(streamUrl) && transport !== "ipc";
+  const displayImage = useDirectImg ? streamUrl : (liveImageUrl ?? frame?.imageDataUrl);
+  const isFastStream = liveBackend === "wda-mjpeg" || liveBackend === "wda-http" || transport === "direct";
   const backendLabel = BACKEND_LABEL[liveBackend] ?? (liveBackend || "connecting");
+  const transportTag = transport === "direct" ? "Direct" : transport === "ipc" ? "Turbo IPC" : "";
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -367,7 +535,9 @@ export const ScreenPanel: React.FC<Props> = ({
           onClick={() => setLiveEnabled((v) => !v)}
         >
           <span className="mp-live-dot" />
-          {liveEnabled ? `LIVE · ${liveFps.toFixed(liveFps >= 10 ? 0 : 1)} fps · ${backendLabel}` : "PAUSED"}
+          {liveEnabled
+            ? `LIVE · ${liveFps.toFixed(liveFps >= 10 ? 0 : 1)} fps · ${backendLabel}${transportTag ? ` (${transportTag})` : ""}`
+            : "PAUSED"}
         </button>
 
         <button
@@ -385,6 +555,14 @@ export const ScreenPanel: React.FC<Props> = ({
           Pick Element
         </button>
 
+        <button
+          className="mp-btn"
+          title="Switch between 30 FPS Smooth mode and HD clarity"
+          onClick={() => setQuality((q) => (q === "smooth" ? "hd" : "smooth"))}
+        >
+          {quality === "smooth" ? "⚡ Smooth" : "✨ HD"}
+        </button>
+
         {mode === "pick" && (
           <button className="mp-btn" disabled={loading || busy} onClick={() => void onRefreshFrame()}>
             {loading ? "Scanning..." : "↻ Tree"}
@@ -395,10 +573,10 @@ export const ScreenPanel: React.FC<Props> = ({
           <button
             className="mp-btn primary"
             disabled={bootstrappingWda}
-            title="Start managed WebDriverAgent for 15 FPS MJPEG live video + direct iOS touch control"
+            title="Start managed WebDriverAgent for 30 FPS direct MJPEG live video + direct iOS touch control"
             onClick={() => void handleBootstrapWda()}
           >
-            {bootstrappingWda ? "Starting WDA..." : "⚡ 15 FPS (WDA)"}
+            {bootstrappingWda ? "Starting WDA..." : "⚡ 30 FPS (WDA)"}
           </button>
         )}
 
@@ -416,7 +594,23 @@ export const ScreenPanel: React.FC<Props> = ({
       <div style={{ textAlign: "center" }}>
         {displayImage ? (
           <div className="mp-canvas-wrap">
-            <img src={displayImage} alt="Live device screen" className="mp-canvas-img" />
+            <img
+              key={useDirectImg ? streamUrl : "ipc-frame"}
+              src={displayImage}
+              alt="Live device screen"
+              className="mp-canvas-img"
+              decoding="async"
+              onLoad={() => {
+                if (useDirectImg && transport === "probing") {
+                  setTransport("direct");
+                }
+              }}
+              onError={() => {
+                if (useDirectImg) {
+                  setTransport("ipc");
+                }
+              }}
+            />
             <svg
               className="mp-canvas-svg"
               viewBox={`0 0 ${liveCoordW} ${liveCoordH}`}

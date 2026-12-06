@@ -89,6 +89,8 @@ export interface LiveFrameData {
   coordHeight: number;
   imageDataUrl?: string;
   capturedAt?: string;
+  streamUrl?: string;
+  eventsUrl?: string;
   recentActions: LiveActionItem[];
   lastActionSeq: number;
   error?: string;

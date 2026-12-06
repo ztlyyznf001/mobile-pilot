@@ -157,9 +157,9 @@ export class WdaManager {
       `/session/${sid}/appium/settings`,
       {
         settings: {
-          mjpegServerFramerate: options.framerate ?? 15,
-          mjpegScalingFactor: options.scalingFactor ?? 50,
-          mjpegServerScreenshotQuality: options.quality ?? 55,
+          mjpegServerFramerate: options.framerate ?? 30,
+          mjpegScalingFactor: options.scalingFactor ?? 38,
+          mjpegServerScreenshotQuality: options.quality ?? 40,
         },
       },
       5_000,

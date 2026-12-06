@@ -1,13 +1,15 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
-import os from "node:os";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
 import type { MobileDevice } from "@mobile-pilot/shared";
 import { ensureDir, execBinaryCommand, execCommand, resolveExecutable } from "../core/env.js";
 import type { IosSidecarClient } from "../drivers/ios/sidecar-client.js";
 import type { WdaManager } from "../drivers/ios/wda-manager.js";
 import type { SomAnnotator } from "./som-annotator.js";
+
+export type LiveQualityPreset = "smooth" | "hd";
 
 export interface LiveActionEvent {
   seq: number;
@@ -34,6 +36,8 @@ export interface LiveFrameResponse {
   coordHeight: number;
   imageDataUrl?: string;
   capturedAt?: string;
+  streamUrl?: string;
+  eventsUrl?: string;
   recentActions: LiveActionEvent[];
   lastActionSeq: number;
   error?: string;
@@ -42,7 +46,10 @@ export interface LiveFrameResponse {
 interface BufferedFrame {
   seq: number;
   hash: string;
-  dataUrl: string;
+  jpegBuf?: Buffer;
+  mimeType: "image/jpeg" | "image/png";
+  cachedDataUrl?: string;
+  rawBuf: Buffer;
   backend: string;
   capturedAt: string;
 }
@@ -50,6 +57,7 @@ interface BufferedFrame {
 interface DeviceStream {
   device: MobileDevice;
   maxDimension: number;
+  quality: LiveQualityPreset;
   running: boolean;
   lastPolledAt: number;
   backend: string;
@@ -59,15 +67,18 @@ interface DeviceStream {
   lastError?: string;
   mjpegReq?: http.ClientRequest;
   waiters: Array<() => void>;
+  mjpegClients: Set<http.ServerResponse>;
+  sseClients: Set<http.ServerResponse>;
   idleTimer?: NodeJS.Timeout;
+  metaTimer?: NodeJS.Timeout;
   wakeLoop?: () => void;
 }
 
 const STREAM_IDLE_STOP_MS = 6_000;
 const MAX_ACTION_HISTORY = 40;
+const MJPEG_BOUNDARY = "mpframe";
 
 function hashBuffer(buf: Buffer): string {
-  // Fast MD5 on compressed JPEG (~30-80KB takes <0.1ms)
   return crypto.createHash("md5").update(buf).digest("hex").slice(0, 16);
 }
 
@@ -83,7 +94,6 @@ export function extractJpegFrames(
   let offset = 0;
 
   while (offset < combined.length - 1) {
-    // Find SOI (FF D8)
     let soi = -1;
     for (let i = offset; i < combined.length - 1; i++) {
       if (combined[i] === 0xff && combined[i + 1] === 0xd8) {
@@ -95,7 +105,6 @@ export function extractJpegFrames(
       return { frames, remainder: Buffer.alloc(0) };
     }
 
-    // Find EOI (FF D9) after SOI
     let eoi = -1;
     for (let i = soi + 2; i < combined.length - 1; i++) {
       if (combined[i] === 0xff && combined[i + 1] === 0xd9) {
@@ -104,7 +113,6 @@ export function extractJpegFrames(
       }
     }
     if (eoi === -1) {
-      // Incomplete frame — keep from SOI onward (cap at 5MB to guard against corrupted streams)
       const tail = combined.subarray(soi);
       return { frames, remainder: tail.length > 5 * 1024 * 1024 ? Buffer.alloc(0) : tail };
     }
@@ -116,13 +124,27 @@ export function extractJpegFrames(
   return { frames, remainder: Buffer.alloc(0) };
 }
 
+function getDataUrl(frame: BufferedFrame): string {
+  if (!frame.cachedDataUrl) {
+    frame.cachedDataUrl = `data:${frame.mimeType};base64,${frame.rawBuf.toString("base64")}`;
+  }
+  return frame.cachedDataUrl;
+}
+
 export class LiveScreenService {
   private readonly streams = new Map<string, DeviceStream>();
+  private readonly knownDevices = new Map<string, MobileDevice>();
   private readonly actions = new Map<string, LiveActionEvent[]>();
   private readonly coordSizes = new Map<string, { width: number; height: number }>();
   private globalActionSeq = 0;
   private globalFrameSeq = 0;
   private readonly tmpDir: string;
+
+  // Embedded local-only HTTP server for zero-copy 30 FPS MJPEG & 0ms SSE action events
+  private httpServer: http.Server | null = null;
+  private httpStartPromise: Promise<{ origin: string; port: number; token: string } | null> | null = null;
+  private httpInfo: { origin: string; port: number; token: string } | null = null;
+  private readonly authToken = crypto.randomBytes(18).toString("hex");
 
   constructor(
     private readonly wda: WdaManager,
@@ -133,15 +155,163 @@ export class LiveScreenService {
     this.tmpDir = ensureDir(path.join(dataDir, "live-frames"));
   }
 
+  async ensureHttpServer(): Promise<{ origin: string; port: number; token: string } | null> {
+    if (this.httpInfo) return this.httpInfo;
+    if (this.httpStartPromise) return this.httpStartPromise;
+
+    this.httpStartPromise = new Promise((resolve) => {
+      const server = http.createServer((req, res) => {
+        this.handleHttpRequest(req, res);
+      });
+      server.on("error", () => {
+        this.httpStartPromise = null;
+        resolve(null);
+      });
+      server.listen(0, "127.0.0.1", () => {
+        const addr = server.address() as AddressInfo | null;
+        if (!addr || typeof addr === "string") {
+          server.close();
+          this.httpStartPromise = null;
+          resolve(null);
+          return;
+        }
+        this.httpServer = server;
+        this.httpInfo = {
+          origin: `http://127.0.0.1:${addr.port}`,
+          port: addr.port,
+          token: this.authToken,
+        };
+        resolve(this.httpInfo);
+      });
+    });
+
+    return this.httpStartPromise;
+  }
+
+  getStreamUrls(
+    deviceId: string,
+    quality: LiveQualityPreset = "smooth",
+  ): { streamUrl?: string; eventsUrl?: string } {
+    if (!this.httpInfo) return {};
+    const q = new URLSearchParams({
+      deviceId,
+      token: this.httpInfo.token,
+      quality,
+    });
+    return {
+      streamUrl: `${this.httpInfo.origin}/mjpeg?${q.toString()}`,
+      eventsUrl: `${this.httpInfo.origin}/events?${q.toString()}`,
+    };
+  }
+
+  private writeMjpegFrame(res: http.ServerResponse, jpegBuf: Buffer): void {
+    if (res.destroyed || res.writableEnded) return;
+    // Drop intermediate frames if socket has queued bytes so glass-to-glass latency stays <15ms
+    if (res.writableLength > 200_000) return;
+    const header = Buffer.from(
+      `--${MJPEG_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpegBuf.length}\r\n\r\n`,
+      "ascii",
+    );
+    res.write(header);
+    res.write(jpegBuf);
+    res.write("\r\n");
+  }
+
+  private pushSse(res: http.ServerResponse, payload: unknown): void {
+    if (res.destroyed || res.writableEnded) return;
+    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  }
+
+  private handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
+    const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    const token = parsedUrl.searchParams.get("token");
+    const deviceId = parsedUrl.searchParams.get("deviceId") ?? "";
+    const quality: LiveQualityPreset =
+      parsedUrl.searchParams.get("quality") === "hd" ? "hd" : "smooth";
+
+    if (token !== this.authToken || !deviceId) {
+      res.writeHead(403, { "Content-Type": "text/plain" });
+      res.end("Forbidden");
+      return;
+    }
+
+    const device = this.knownDevices.get(deviceId);
+    if (!device) {
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("Device stream not initialized");
+      return;
+    }
+
+    const maxDim = quality === "hd" ? 840 : 540;
+    const stream = this.ensureStream(device, maxDim, quality);
+
+    if (parsedUrl.pathname === "/mjpeg") {
+      res.writeHead(200, {
+        "Content-Type": `multipart/x-mixed-replace; boundary=${MJPEG_BOUNDARY}`,
+        "Cache-Control": "no-store, no-cache, must-revalidate",
+        Pragma: "no-cache",
+        Connection: "keep-alive",
+        "Access-Control-Allow-Origin": "*",
+      });
+      stream.mjpegClients.add(res);
+      stream.lastPolledAt = Date.now();
+
+      // Immediately push the latest buffered JPEG so first paint is instant
+      if (stream.latest?.jpegBuf) {
+        this.writeMjpegFrame(res, stream.latest.jpegBuf);
+      }
+
+      req.on("close", () => {
+        stream.mjpegClients.delete(res);
+      });
+      return;
+    }
+
+    if (parsedUrl.pathname === "/events") {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+        "Access-Control-Allow-Origin": "*",
+      });
+      stream.sseClients.add(res);
+      stream.lastPolledAt = Date.now();
+      this.pushSse(res, this.buildMetaPayload(stream));
+
+      req.on("close", () => {
+        stream.sseClients.delete(res);
+      });
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  }
+
+  private buildMetaPayload(stream: DeviceStream) {
+    const size = this.coordSizes.get(stream.device.id) ?? {
+      width: stream.device.platform === "ios" ? 393 : 1080,
+      height: stream.device.platform === "ios" ? 852 : 2400,
+    };
+    return {
+      type: "meta",
+      deviceId: stream.device.id,
+      backend: stream.backend,
+      fps: this.computeFps(stream),
+      wdaActive: stream.wdaActive,
+      coordWidth: size.width,
+      coordHeight: size.height,
+      error: stream.lastError,
+    };
+  }
+
   updateCoordSize(deviceId: string, width?: number, height?: number): void {
     if (width && height && width > 0 && height > 0) {
       this.coordSizes.set(deviceId, { width, height });
     }
   }
 
-  recordAction(
-    event: Omit<LiveActionEvent, "seq" | "timestamp">,
-  ): LiveActionEvent {
+  recordAction(event: Omit<LiveActionEvent, "seq" | "timestamp">): LiveActionEvent {
     const full: LiveActionEvent = {
       ...event,
       seq: ++this.globalActionSeq,
@@ -156,10 +326,15 @@ export class LiveScreenService {
     if (list.length > MAX_ACTION_HISTORY) {
       list.splice(0, list.length - MAX_ACTION_HISTORY);
     }
-    // Wake active stream immediately so sidebar shows the visual effect right away
+
     const stream = this.streams.get(event.deviceId);
-    if (stream?.wakeLoop) {
-      stream.wakeLoop();
+    if (stream) {
+      // Broadcast immediately over SSE (0ms) and wake any waiting long-poll RPC
+      for (const client of stream.sseClients) {
+        this.pushSse(client, { type: "action", event: full });
+      }
+      this.wakeWaiters(stream);
+      if (stream.wakeLoop) stream.wakeLoop();
     }
     return full;
   }
@@ -171,30 +346,49 @@ export class LiveScreenService {
     return { events, lastSeq };
   }
 
-  private pushFrame(stream: DeviceStream, jpegBuf: Buffer, backend: string): void {
+  private wakeWaiters(stream: DeviceStream): void {
+    if (stream.waiters.length > 0) {
+      const waiters = stream.waiters.splice(0, stream.waiters.length);
+      for (const wake of waiters) wake();
+    }
+  }
+
+  private pushFrame(
+    stream: DeviceStream,
+    buf: Buffer,
+    backend: string,
+    mimeType: "image/jpeg" | "image/png" = "image/jpeg",
+  ): void {
     const now = Date.now();
     stream.backend = backend;
     stream.lastError = undefined;
     stream.frameTimestamps.push(now);
-    // Keep 2-second rolling window for FPS
     while (stream.frameTimestamps.length > 0 && now - stream.frameTimestamps[0]! > 2_000) {
       stream.frameTimestamps.shift();
     }
 
-    const hash = hashBuffer(jpegBuf);
-    if (!stream.latest || stream.latest.hash !== hash) {
+    const hash = hashBuffer(buf);
+    const changed = !stream.latest || stream.latest.hash !== hash;
+    if (changed) {
       stream.latest = {
         seq: ++this.globalFrameSeq,
         hash,
-        dataUrl: `data:image/jpeg;base64,${jpegBuf.toString("base64")}`,
+        jpegBuf: mimeType === "image/jpeg" ? buf : undefined,
+        mimeType,
+        rawBuf: buf,
         backend,
         capturedAt: new Date(now).toISOString(),
       };
-    }
 
-    if (stream.waiters.length > 0) {
-      const waiters = stream.waiters.splice(0, stream.waiters.length);
-      for (const wake of waiters) wake();
+      // Zero-copy push directly to all connected native MJPEG <img> clients (no base64!)
+      if (mimeType === "image/jpeg" && stream.mjpegClients.size > 0) {
+        for (const client of stream.mjpegClients) {
+          this.writeMjpegFrame(client, buf);
+        }
+      }
+
+      // Wake any long-polling MCP fallback clients in <0.1ms
+      this.wakeWaiters(stream);
     }
   }
 
@@ -206,14 +400,18 @@ export class LiveScreenService {
     if (stream.frameTimestamps.length < 2) {
       return stream.frameTimestamps.length === 1 ? 1 : 0;
     }
-    const spanSec = Math.max(0.5, (now - stream.frameTimestamps[0]!) / 1000);
+    const spanSec = Math.max(0.4, (now - stream.frameTimestamps[0]!) / 1000);
     return Math.round((stream.frameTimestamps.length / spanSec) * 10) / 10;
   }
 
-  /**
-   * Connects to WDA's built-in MJPEG server (port 9100 by default) for zero-fork 15+ FPS streaming.
-   * Resolves `true` once MJPEG stream ends cleanly, or `false` if unavailable.
-   */
+  private isStreamActive(stream: DeviceStream): boolean {
+    if (stream.mjpegClients.size > 0 || stream.sseClients.size > 0) {
+      stream.lastPolledAt = Date.now();
+      return true;
+    }
+    return Date.now() - stream.lastPolledAt <= STREAM_IDLE_STOP_MS;
+  }
+
   private connectWdaMjpeg(stream: DeviceStream): Promise<boolean> {
     const mjpegPort = this.wda.getMjpegPort(stream.device);
     return new Promise<boolean>((resolve) => {
@@ -242,10 +440,9 @@ export class LiveScreenService {
             }
             const extracted = extractJpegFrames(carry, chunk);
             carry = extracted.remainder;
-            // Only process the newest frame in this chunk to guarantee zero latency buildup
             const newest = extracted.frames[extracted.frames.length - 1];
             if (newest && newest.length > 500) {
-              this.pushFrame(stream, newest, "wda-mjpeg");
+              this.pushFrame(stream, newest, "wda-mjpeg", "image/jpeg");
             }
           });
           res.on("end", () => resolve(connected));
@@ -260,9 +457,7 @@ export class LiveScreenService {
           resolve(false);
         }
       });
-      req.on("error", () => {
-        resolve(connected);
-      });
+      req.on("error", () => resolve(connected));
     });
   }
 
@@ -271,7 +466,6 @@ export class LiveScreenService {
     const safeId = device.id.replace(/[^a-zA-Z0-9_-]/g, "_");
 
     if (device.platform === "ios") {
-      // Fast path 1: WDA /screenshot HTTP endpoint
       const wdaStatus = await this.wda.checkStatus(device);
       stream.wdaActive = wdaStatus.ready;
       if (wdaStatus.ready) {
@@ -286,7 +480,7 @@ export class LiveScreenService {
             maxDimension,
           });
           if (fast.success && fast.base64) {
-            this.pushFrame(stream, Buffer.from(fast.base64, "base64"), "wda-http");
+            this.pushFrame(stream, Buffer.from(fast.base64, "base64"), "wda-http", "image/jpeg");
             return;
           }
         } catch {
@@ -294,7 +488,6 @@ export class LiveScreenService {
         }
       }
 
-      // Fast path 2: iOS Simulator direct JPEG + resident CoreGraphics thumbnail downscale
       if (device.kind === "simulator") {
         const tmpJpg = path.join(this.tmpDir, `live-${safeId}.jpg`);
         const res = await execCommand(
@@ -309,9 +502,9 @@ export class LiveScreenService {
             maxDimension,
           });
           if (fast.success && fast.base64) {
-            this.pushFrame(stream, Buffer.from(fast.base64, "base64"), "simctl-live");
+            this.pushFrame(stream, Buffer.from(fast.base64, "base64"), "simctl-live", "image/jpeg");
           } else {
-            this.pushFrame(stream, fs.readFileSync(tmpJpg), "simctl-live");
+            this.pushFrame(stream, fs.readFileSync(tmpJpg), "simctl-live", "image/jpeg");
           }
           return;
         }
@@ -319,7 +512,6 @@ export class LiveScreenService {
         return;
       }
 
-      // Fast path 3: Physical iOS via pymobiledevice3 sidecar
       try {
         const shot = await this.sidecar.takeScreenshot(device.udid ?? device.id);
         const tmpImg = path.join(this.tmpDir, `live-${safeId}.png`);
@@ -330,9 +522,9 @@ export class LiveScreenService {
           maxDimension,
         });
         if (fast.success && fast.base64) {
-          this.pushFrame(stream, Buffer.from(fast.base64, "base64"), `sidecar-${shot.backend}`);
+          this.pushFrame(stream, Buffer.from(fast.base64, "base64"), `sidecar-${shot.backend}`, "image/jpeg");
         } else {
-          this.pushFrame(stream, Buffer.from(shot.base64, "base64"), `sidecar-${shot.backend}`);
+          this.pushFrame(stream, Buffer.from(shot.base64, "base64"), `sidecar-${shot.backend}`, "image/png");
         }
       } catch (err) {
         stream.lastError = err instanceof Error ? err.message : String(err);
@@ -340,7 +532,6 @@ export class LiveScreenService {
       return;
     }
 
-    // Android: direct in-memory `adb exec-out screencap -p` -> resident CoreGraphics JPEG downscale
     const adb = resolveExecutable("adb");
     if (!adb) {
       stream.lastError = "adb not found";
@@ -358,51 +549,42 @@ export class LiveScreenService {
         maxDimension,
       });
       if (fast.success && fast.base64) {
-        this.pushFrame(stream, Buffer.from(fast.base64, "base64"), "adb-screencap");
+        this.pushFrame(stream, Buffer.from(fast.base64, "base64"), "adb-screencap", "image/jpeg");
       } else {
-        // Non-macOS fallback: send PNG directly as data URL
-        const now = Date.now();
-        stream.backend = "adb-screencap-png";
-        stream.frameTimestamps.push(now);
-        const hash = hashBuffer(cap.stdout);
-        if (!stream.latest || stream.latest.hash !== hash) {
-          stream.latest = {
-            seq: ++this.globalFrameSeq,
-            hash,
-            dataUrl: `data:image/png;base64,${cap.stdout.toString("base64")}`,
-            backend: "adb-screencap-png",
-            capturedAt: new Date(now).toISOString(),
-          };
-        }
-        const waiters = stream.waiters.splice(0, stream.waiters.length);
-        for (const wake of waiters) wake();
+        this.pushFrame(stream, cap.stdout, "adb-screencap-png", "image/png");
       }
       return;
     }
     stream.lastError = cap.stderr.trim() || "adb screencap failed";
   }
 
+  private async applyWdaQuality(stream: DeviceStream): Promise<void> {
+    const opts =
+      stream.quality === "hd"
+        ? { framerate: 30, scalingFactor: 60, quality: 65 }
+        : { framerate: 30, scalingFactor: 38, quality: 40 };
+    await this.wda.configureMjpegStream(stream.device, opts).catch(() => {});
+  }
+
   private async runLoop(stream: DeviceStream): Promise<void> {
     let mjpegTriedAt = 0;
 
     while (stream.running) {
-      if (Date.now() - stream.lastPolledAt > STREAM_IDLE_STOP_MS) {
+      if (!this.isStreamActive(stream)) {
         this.stop(stream.device.id);
         return;
       }
 
-      // On iOS, try upgrading to WDA 15 FPS MJPEG stream whenever WDA is active
-      if (stream.device.platform === "ios" && Date.now() - mjpegTriedAt > 4_000) {
+      if (stream.device.platform === "ios" && Date.now() - mjpegTriedAt > 3_000) {
         const wdaStatus = await this.wda.checkStatus(stream.device);
         stream.wdaActive = wdaStatus.ready;
         if (wdaStatus.ready) {
           mjpegTriedAt = Date.now();
-          await this.wda.configureMjpegStream(stream.device).catch(() => {});
+          await this.applyWdaQuality(stream);
           const usedMjpeg = await this.connectWdaMjpeg(stream);
           if (!stream.running) return;
           if (usedMjpeg) {
-            // MJPEG dropped (e.g. WDA restarted); brief pause then loop
-            await new Promise((r) => setTimeout(r, 300));
+            await new Promise((r) => setTimeout(r, 250));
             continue;
           }
         }
@@ -411,8 +593,7 @@ export class LiveScreenService {
       await this.captureSingleFrame(stream);
       if (!stream.running) return;
 
-      // Sleep briefly between fallback frames, interruptible by immediate action wakeup
-      const delayMs = stream.wdaActive ? 40 : stream.device.platform === "android" ? 80 : 120;
+      const delayMs = stream.wdaActive ? 25 : stream.device.platform === "android" ? 40 : 80;
       await new Promise<void>((resolve) => {
         const timer = setTimeout(() => {
           stream.wakeLoop = undefined;
@@ -427,18 +608,29 @@ export class LiveScreenService {
     }
   }
 
-  private ensureStream(device: MobileDevice, maxDimension: number): DeviceStream {
+  private ensureStream(
+    device: MobileDevice,
+    maxDimension: number,
+    quality: LiveQualityPreset,
+  ): DeviceStream {
+    this.knownDevices.set(device.id, device);
     let stream = this.streams.get(device.id);
     if (stream && stream.running) {
+      const qualityChanged = stream.quality !== quality;
       stream.device = device;
       stream.maxDimension = maxDimension;
+      stream.quality = quality;
       stream.lastPolledAt = Date.now();
+      if (qualityChanged && stream.wdaActive) {
+        void this.applyWdaQuality(stream);
+      }
       return stream;
     }
 
     stream = {
       device,
       maxDimension,
+      quality,
       running: true,
       lastPolledAt: Date.now(),
       backend: device.platform === "ios" ? "starting" : "adb-screencap",
@@ -446,15 +638,25 @@ export class LiveScreenService {
       latest: stream?.latest ?? null,
       frameTimestamps: [],
       waiters: [],
+      mjpegClients: new Set(),
+      sseClients: new Set(),
     };
     this.streams.set(device.id, stream);
 
-    // Watchdog timer stops stream automatically if sidebar closes or switches tabs
     stream.idleTimer = setInterval(() => {
-      if (stream && Date.now() - stream.lastPolledAt > STREAM_IDLE_STOP_MS) {
+      if (stream && !this.isStreamActive(stream)) {
         this.stop(device.id);
       }
     }, 2_000);
+
+    stream.metaTimer = setInterval(() => {
+      if (stream && stream.sseClients.size > 0) {
+        const meta = this.buildMetaPayload(stream);
+        for (const client of stream.sseClients) {
+          this.pushSse(client, meta);
+        }
+      }
+    }, 1_000);
 
     void this.runLoop(stream).catch(() => {
       this.stop(device.id);
@@ -469,15 +671,45 @@ export class LiveScreenService {
       sinceSeq?: number;
       sinceActionSeq?: number;
       maxDimension?: number;
+      quality?: LiveQualityPreset;
+      /** Server-side long-poll duration (ms) to wait for a new frame/action before returning unchanged */
+      waitForChangeMs?: number;
     } = {},
   ): Promise<LiveFrameResponse> {
-    const maxDimension = Math.min(Math.max(options.maxDimension ?? 640, 320), 1080);
-    const stream = this.ensureStream(device, maxDimension);
+    const quality = options.quality ?? "smooth";
+    const maxDimension = Math.min(
+      Math.max(options.maxDimension ?? (quality === "hd" ? 840 : 540), 320),
+      1080,
+    );
+    await this.ensureHttpServer();
+    const stream = this.ensureStream(device, maxDimension, quality);
+    const urls = this.getStreamUrls(device.id, quality);
 
-    // Wait briefly on cold start until first frame lands
+    const hasPendingAction = () => {
+      const list = this.actions.get(device.id);
+      if (!list || list.length === 0) return false;
+      return list[list.length - 1]!.seq > (options.sinceActionSeq ?? 0);
+    };
+
+    const isUnchanged = () =>
+      stream.latest !== null &&
+      options.sinceSeq !== undefined &&
+      options.sinceSeq === stream.latest.seq &&
+      !hasPendingAction();
+
+    // Wait on cold start, OR long-poll cleanly until next frame or action arrives (0ms jitter!)
     if (!stream.latest) {
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, 2_500);
+        stream.waiters.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    } else if (options.waitForChangeMs && options.waitForChangeMs > 0 && isUnchanged()) {
+      const waitMs = Math.min(options.waitForChangeMs, 2_000);
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, waitMs);
         stream.waiters.push(() => {
           clearTimeout(timer);
           resolve();
@@ -505,6 +737,7 @@ export class LiveScreenService {
         wdaActive: stream.wdaActive,
         coordWidth: size.width,
         coordHeight: size.height,
+        ...urls,
         recentActions,
         lastActionSeq,
         error: stream.lastError ?? "Waiting for first device frame...",
@@ -522,8 +755,9 @@ export class LiveScreenService {
       wdaActive: stream.wdaActive,
       coordWidth: size.width,
       coordHeight: size.height,
-      imageDataUrl: unchanged ? undefined : stream.latest.dataUrl,
+      imageDataUrl: unchanged ? undefined : getDataUrl(stream.latest),
       capturedAt: stream.latest.capturedAt,
+      ...urls,
       recentActions,
       lastActionSeq,
     };
@@ -537,15 +771,26 @@ export class LiveScreenService {
       clearInterval(stream.idleTimer);
       stream.idleTimer = undefined;
     }
+    if (stream.metaTimer) {
+      clearInterval(stream.metaTimer);
+      stream.metaTimer = undefined;
+    }
     if (stream.mjpegReq) {
       stream.mjpegReq.destroy();
       stream.mjpegReq = undefined;
     }
+    for (const c of stream.mjpegClients) {
+      if (!c.destroyed) c.end();
+    }
+    stream.mjpegClients.clear();
+    for (const c of stream.sseClients) {
+      if (!c.destroyed) c.end();
+    }
+    stream.sseClients.clear();
     if (stream.wakeLoop) {
       stream.wakeLoop();
     }
-    const waiters = stream.waiters.splice(0, stream.waiters.length);
-    for (const wake of waiters) wake();
+    this.wakeWaiters(stream);
   }
 
   dispose(): void {
@@ -553,5 +798,11 @@ export class LiveScreenService {
       this.stop(id);
     }
     this.streams.clear();
+    if (this.httpServer) {
+      this.httpServer.close();
+      this.httpServer = null;
+      this.httpInfo = null;
+      this.httpStartPromise = null;
+    }
   }
 }

@@ -1,12 +1,14 @@
+import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import type { MobileDevice } from "@mobile-pilot/shared";
-import { ensureDir, execBinaryCommand, execCommand, resolveExecutable } from "../core/env.js";
+import { buildEnrichedEnv, ensureDir, execBinaryCommand, execCommand, resolveExecutable } from "../core/env.js";
 import type { IosSidecarClient } from "../drivers/ios/sidecar-client.js";
 import type { WdaManager } from "../drivers/ios/wda-manager.js";
+import { H264StreamDecoder } from "./h264-decoder.js";
 import type { SomAnnotator } from "./som-annotator.js";
 
 export type LiveQualityPreset = "smooth" | "hd";
@@ -66,6 +68,8 @@ interface DeviceStream {
   frameTimestamps: number[];
   lastError?: string;
   mjpegReq?: http.ClientRequest;
+  adbProc?: ChildProcess;
+  decoderProc?: ChildProcess;
   waiters: Array<() => void>;
   mjpegClients: Set<http.ServerResponse>;
   sseClients: Set<http.ServerResponse>;
@@ -139,6 +143,7 @@ export class LiveScreenService {
   private globalActionSeq = 0;
   private globalFrameSeq = 0;
   private readonly tmpDir: string;
+  private readonly h264Decoder: H264StreamDecoder;
 
   // Embedded local-only HTTP server for zero-copy 30 FPS MJPEG & 0ms SSE action events
   private httpServer: http.Server | null = null;
@@ -153,6 +158,7 @@ export class LiveScreenService {
     dataDir: string,
   ) {
     this.tmpDir = ensureDir(path.join(dataDir, "live-frames"));
+    this.h264Decoder = new H264StreamDecoder(dataDir);
   }
 
   async ensureHttpServer(): Promise<{ origin: string; port: number; token: string } | null> {
@@ -566,8 +572,146 @@ export class LiveScreenService {
     await this.wda.configureMjpegStream(stream.device, opts).catch(() => {});
   }
 
+  private async ensureAndroidCoordSize(device: MobileDevice): Promise<{ width: number; height: number }> {
+    const existing = this.coordSizes.get(device.id);
+    if (existing) return existing;
+    const adb = resolveExecutable("adb");
+    if (adb) {
+      const res = await execCommand(adb, ["-s", device.id, "shell", "wm", "size"], { timeoutMs: 4_000 });
+      const m =
+        res.stdout.match(/Override size:\s*(\d+)x(\d+)/i) ??
+        res.stdout.match(/Physical size:\s*(\d+)x(\d+)/i);
+      if (m?.[1] && m?.[2]) {
+        const size = { width: Number(m[1]), height: Number(m[2]) };
+        this.coordSizes.set(device.id, size);
+        return size;
+      }
+    }
+    return { width: 1080, height: 2400 };
+  }
+
+  /**
+   * Streams hardware H.264 from Android `adb exec-out screenrecord --output-format=h264 -`
+   * through Apple Silicon VideoToolbox (or ffmpeg on Linux/Windows) into zero-copy MJPEG at 30 FPS.
+   */
+  private async connectAndroidH264(stream: DeviceStream): Promise<boolean> {
+    const adb = resolveExecutable("adb");
+    if (!adb) return false;
+
+    const quality = stream.quality === "hd" ? 0.72 : 0.50;
+    const decoderSpawn = await this.h264Decoder.spawnDecoder({
+      jpegQuality: quality,
+      maxFps: 60,
+    });
+    if (!decoderSpawn) return false;
+
+    const phys = await this.ensureAndroidCoordSize(stream.device);
+    const targetLong = stream.quality === "hd" ? 1440 : 1024;
+    const scale = Math.min(1, targetLong / Math.max(phys.width, phys.height));
+    // Align to 16px multiples for maximum Android MediaCodec hardware compatibility
+    const encW = Math.max(256, Math.round((phys.width * scale) / 16) * 16);
+    const encH = Math.max(256, Math.round((phys.height * scale) / 16) * 16);
+    const bitrate = stream.quality === "hd" ? "4000000" : "2200000";
+
+    // Grab one instant screencap on cold start so static screens paint right away before first animation
+    if (!stream.latest) {
+      void this.captureSingleFrame(stream).catch(() => {});
+    }
+
+    return new Promise<boolean>((resolve) => {
+      const env = buildEnrichedEnv();
+      const adbProc = spawn(
+        adb,
+        [
+          "-s",
+          stream.device.id,
+          "exec-out",
+          "screenrecord",
+          "--output-format=h264",
+          "--size",
+          `${encW}x${encH}`,
+          "--bit-rate",
+          bitrate,
+          "--time-limit",
+          "180",
+          "-",
+        ],
+        { env, stdio: ["ignore", "pipe", "pipe"] },
+      );
+
+      const decProc = decoderSpawn.proc;
+      stream.adbProc = adbProc;
+      stream.decoderProc = decProc;
+      stream.backend = decoderSpawn.backend;
+
+      let carry: Buffer = Buffer.alloc(0);
+      let producedFrames = 0;
+      let sawH264Bytes = false;
+      let finished = false;
+
+      const finish = (ok: boolean) => {
+        if (finished) return;
+        finished = true;
+        if (stream.adbProc === adbProc) stream.adbProc = undefined;
+        if (stream.decoderProc === decProc) stream.decoderProc = undefined;
+        if (!adbProc.killed) adbProc.kill("SIGTERM");
+        if (!decProc.killed) decProc.kill("SIGTERM");
+        resolve(ok);
+      };
+
+      adbProc.stdout.on("data", (chunk: Buffer) => {
+        if (!stream.running) {
+          finish(true);
+          return;
+        }
+        sawH264Bytes = true;
+        if (!decProc.stdin.destroyed && decProc.stdin.writable) {
+          decProc.stdin.write(chunk);
+        }
+      });
+
+      decProc.stdout.on("data", (chunk: Buffer) => {
+        if (!stream.running) {
+          finish(true);
+          return;
+        }
+        const extracted = extractJpegFrames(carry, chunk);
+        carry = extracted.remainder;
+        const newest = extracted.frames[extracted.frames.length - 1];
+        if (newest && newest.length > 500) {
+          producedFrames++;
+          this.pushFrame(stream, newest, decoderSpawn.backend, "image/jpeg");
+        }
+      });
+
+      // If screenrecord fails immediately (unsupported on a specific ROM), fall back cleanly to screencap
+      const startupGuard = setTimeout(() => {
+        if (!sawH264Bytes) {
+          finish(false);
+        }
+      }, 3_000);
+
+      const onClose = () => {
+        clearTimeout(startupGuard);
+        finish(sawH264Bytes || producedFrames > 0);
+      };
+
+      adbProc.on("close", onClose);
+      adbProc.on("error", () => {
+        clearTimeout(startupGuard);
+        finish(false);
+      });
+      decProc.on("close", onClose);
+      decProc.on("error", () => {
+        clearTimeout(startupGuard);
+        finish(false);
+      });
+    });
+  }
+
   private async runLoop(stream: DeviceStream): Promise<void> {
     let mjpegTriedAt = 0;
+    let androidH264TriedAt = 0;
 
     while (stream.running) {
       if (!this.isStreamActive(stream)) {
@@ -587,6 +731,18 @@ export class LiveScreenService {
             await new Promise((r) => setTimeout(r, 250));
             continue;
           }
+        }
+      }
+
+      if (stream.device.platform === "android" && Date.now() - androidH264TriedAt > 5_000) {
+        androidH264TriedAt = Date.now();
+        const usedH264 = await this.connectAndroidH264(stream);
+        if (!stream.running) return;
+        if (usedH264) {
+          // 180s screenrecord segment ended or quality switched — renew immediately!
+          androidH264TriedAt = 0;
+          await new Promise((r) => setTimeout(r, 150));
+          continue;
         }
       }
 
@@ -623,6 +779,9 @@ export class LiveScreenService {
       stream.lastPolledAt = Date.now();
       if (qualityChanged && stream.wdaActive) {
         void this.applyWdaQuality(stream);
+      }
+      if (qualityChanged && stream.adbProc && !stream.adbProc.killed) {
+        stream.adbProc.kill("SIGTERM");
       }
       return stream;
     }
@@ -778,6 +937,14 @@ export class LiveScreenService {
     if (stream.mjpegReq) {
       stream.mjpegReq.destroy();
       stream.mjpegReq = undefined;
+    }
+    if (stream.adbProc && !stream.adbProc.killed) {
+      stream.adbProc.kill("SIGTERM");
+      stream.adbProc = undefined;
+    }
+    if (stream.decoderProc && !stream.decoderProc.killed) {
+      stream.decoderProc.kill("SIGTERM");
+      stream.decoderProc = undefined;
     }
     for (const c of stream.mjpegClients) {
       if (!c.destroyed) c.end();

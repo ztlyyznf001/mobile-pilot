@@ -37,6 +37,8 @@ const BACKEND_LABEL: Record<string, string> = {
   "wda-mjpeg": "WDA MJPEG",
   "wda-http": "WDA HTTP",
   "simctl-live": "Simctl",
+  "adb-h264-vt": "Android H.264",
+  "adb-h264-ffmpeg": "Android H.264",
   "adb-screencap": "ADB Live",
   "adb-screencap-png": "ADB PNG",
 };
@@ -520,7 +522,11 @@ export const ScreenPanel: React.FC<Props> = ({
 
   const useDirectImg = liveEnabled && Boolean(streamUrl) && transport !== "ipc";
   const displayImage = useDirectImg ? streamUrl : (liveImageUrl ?? frame?.imageDataUrl);
-  const isFastStream = liveBackend === "wda-mjpeg" || liveBackend === "wda-http" || transport === "direct";
+  const isFastStream =
+    liveBackend === "wda-mjpeg" ||
+    liveBackend === "wda-http" ||
+    liveBackend.startsWith("adb-h264") ||
+    transport === "direct";
   const backendLabel = BACKEND_LABEL[liveBackend] ?? (liveBackend || "connecting");
   const transportTag = transport === "direct" ? "Direct" : transport === "ipc" ? "Turbo IPC" : "";
 

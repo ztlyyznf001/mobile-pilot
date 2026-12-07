@@ -155,6 +155,7 @@ export class LiveScreenService {
   private readonly tmpDir: string;
   private readonly h264Decoder: H264StreamDecoder;
   private scrcpyPromise: Promise<{ serverPath: string; version: string } | null> | null = null;
+  private simctlBinPromise: Promise<string | null> | null = null;
   private readonly scrcpyPushedDevices = new Set<string>();
 
   // Embedded local-only HTTP server for zero-copy 30 FPS MJPEG & 0ms SSE action events
@@ -465,9 +466,12 @@ export class LiveScreenService {
             }
             const extracted = extractJpegFrames(carry, chunk);
             carry = extracted.remainder;
-            const newest = extracted.frames[extracted.frames.length - 1];
-            if (newest && newest.length > 500) {
-              this.pushFrame(stream, newest, "wda-mjpeg", "image/jpeg", true);
+            const toPush =
+              extracted.frames.length > 2 ? extracted.frames.slice(-2) : extracted.frames;
+            for (const frame of toPush) {
+              if (frame.length > 500) {
+                this.pushFrame(stream, frame, "wda-mjpeg", "image/jpeg", true);
+              }
             }
           });
           res.on("end", () => resolve(connected));
@@ -515,11 +519,16 @@ export class LiveScreenService {
 
       if (device.kind === "simulator") {
         const tmpJpg = path.join(this.tmpDir, `live-${safeId}.jpg`);
-        const res = await execCommand(
-          "xcrun",
-          ["simctl", "io", device.id, "screenshot", "--type=jpeg", tmpJpg],
-          { timeoutMs: 8_000 },
-        );
+        const simctlBin = await this.resolveSimctlBin();
+        const res = simctlBin
+          ? await execCommand(simctlBin, ["io", device.id, "screenshot", "--type=jpeg", tmpJpg], {
+              timeoutMs: 8_000,
+            })
+          : await execCommand(
+              "xcrun",
+              ["simctl", "io", device.id, "screenshot", "--type=jpeg", tmpJpg],
+              { timeoutMs: 8_000 },
+            );
         if (res.exitCode === 0 && fs.existsSync(tmpJpg)) {
           const fast = await this.som.annotate({
             inputPngPath: tmpJpg,
@@ -583,11 +592,22 @@ export class LiveScreenService {
     stream.lastError = cap.stderr.trim() || "adb screencap failed";
   }
 
+  private resolveSimctlBin(): Promise<string | null> {
+    if (this.simctlBinPromise) return this.simctlBinPromise;
+    this.simctlBinPromise = execCommand("xcrun", ["--find", "simctl"], { timeoutMs: 3_000 })
+      .then((res) => {
+        const p = res.stdout.trim();
+        return res.exitCode === 0 && p && fs.existsSync(p) ? p : null;
+      })
+      .catch(() => null);
+    return this.simctlBinPromise;
+  }
+
   private async applyWdaQuality(stream: DeviceStream): Promise<void> {
     const opts =
       stream.quality === "hd"
-        ? { framerate: 30, scalingFactor: 60, quality: 65 }
-        : { framerate: 30, scalingFactor: 38, quality: 40 };
+        ? { framerate: 45, scalingFactor: 58, quality: 62 }
+        : { framerate: 60, scalingFactor: 34, quality: 35 };
     await this.wda.configureMjpegStream(stream.device, opts).catch(() => {});
   }
 
@@ -986,6 +1006,7 @@ export class LiveScreenService {
 
   private async runLoop(stream: DeviceStream): Promise<void> {
     let mjpegTriedAt = 0;
+    let wdaAutoStartTriggered = false;
     let androidH264TriedAt = 0;
 
     while (stream.running) {
@@ -994,7 +1015,7 @@ export class LiveScreenService {
         return;
       }
 
-      if (stream.device.platform === "ios" && Date.now() - mjpegTriedAt > 3_000) {
+      if (stream.device.platform === "ios" && Date.now() - mjpegTriedAt > 1_500) {
         const wdaStatus = await this.wda.checkStatus(stream.device);
         stream.wdaActive = wdaStatus.ready;
         if (wdaStatus.ready) {
@@ -1006,6 +1027,19 @@ export class LiveScreenService {
             await new Promise((r) => setTimeout(r, 250));
             continue;
           }
+        } else if (!wdaAutoStartTriggered && typeof this.wda.tryAutoStart === "function") {
+          wdaAutoStartTriggered = true;
+          // Silently relaunch prebuilt WDA in background (~2-3s) so iOS auto-upgrades to 60 FPS MJPEG
+          void this.wda
+            .tryAutoStart(stream.device)
+            .then((ready) => {
+              if (ready && stream.running) {
+                stream.wdaActive = true;
+                mjpegTriedAt = 0;
+                stream.wakeLoop?.();
+              }
+            })
+            .catch(() => {});
         }
       }
 
@@ -1032,7 +1066,7 @@ export class LiveScreenService {
       await this.captureSingleFrame(stream);
       if (!stream.running) return;
 
-      const delayMs = stream.wdaActive ? 25 : stream.device.platform === "android" ? 40 : 80;
+      const delayMs = stream.wdaActive ? 15 : stream.device.platform === "android" ? 25 : 10;
       await new Promise<void>((resolve) => {
         const timer = setTimeout(() => {
           stream.wakeLoop = undefined;

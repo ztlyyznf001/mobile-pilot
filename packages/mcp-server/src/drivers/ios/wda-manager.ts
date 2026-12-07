@@ -27,6 +27,11 @@ export class WdaManager {
   private readonly derivedDir: string;
   private readonly srcDir: string;
   private readonly sessions = new Map<string, ManagedWdaProcess>();
+  private readonly startingPromises = new Map<
+    string,
+    Promise<{ ready: boolean; baseUrl: string; message: string }>
+  >();
+  private readonly autoStartAttemptedAt = new Map<string, number>();
   private readonly statusCache = new Map<
     string,
     { ready: boolean; baseUrl: string; osVersion?: string; expiresAt: number }
@@ -146,6 +151,43 @@ export class WdaManager {
     return Number(process.env.MOBILE_PILOT_WDA_MJPEG_PORT || 9100);
   }
 
+  hasPrebuilt(device: MobileDevice): boolean {
+    const cfg = this.getConfig();
+    const projectPath = cfg.wdaProjectPath ?? path.join(this.srcDir, "WebDriverAgent.xcodeproj");
+    if (!fs.existsSync(projectPath)) return false;
+    if (device.kind === "physical" && !cfg.teamId) return false;
+    const derivedPath = path.join(
+      this.derivedDir,
+      device.kind === "simulator" ? "simulator" : "device",
+    );
+    const productsDir = path.join(derivedPath, "Build", "Products");
+    if (!fs.existsSync(productsDir)) return false;
+    try {
+      return fs.readdirSync(productsDir).some((f) => f.endsWith(".xctestrun"));
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Non-intrusive background auto-start when WDA has already been compiled once for this target.
+   * Launches prebuilt `test-without-building` (~2-3s) so iOS live mirror upgrades to 60 FPS automatically.
+   */
+  async tryAutoStart(device: MobileDevice): Promise<boolean> {
+    if (!this.hasPrebuilt(device)) return false;
+    const current = await this.checkStatus(device);
+    if (current.ready) return true;
+
+    const lastAttempt = this.autoStartAttemptedAt.get(device.id) ?? 0;
+    if (Date.now() - lastAttempt < 60_000) return false;
+    this.autoStartAttemptedAt.set(device.id, Date.now());
+
+    const cfg = this.getConfig();
+    const projectPath = cfg.wdaProjectPath ?? path.join(this.srcDir, "WebDriverAgent.xcodeproj");
+    const res = await this.ensureStarted(device, { wdaProjectPath: projectPath });
+    return res.ready;
+  }
+
   async configureMjpegStream(
     device: MobileDevice,
     options: { framerate?: number; scalingFactor?: number; quality?: number } = {},
@@ -157,9 +199,9 @@ export class WdaManager {
       `/session/${sid}/appium/settings`,
       {
         settings: {
-          mjpegServerFramerate: options.framerate ?? 30,
-          mjpegScalingFactor: options.scalingFactor ?? 38,
-          mjpegServerScreenshotQuality: options.quality ?? 40,
+          mjpegServerFramerate: options.framerate ?? 60,
+          mjpegScalingFactor: options.scalingFactor ?? 34,
+          mjpegServerScreenshotQuality: options.quality ?? 35,
         },
       },
       5_000,
@@ -221,6 +263,20 @@ export class WdaManager {
    * the target iOS physical device or simulator, forwarding port 8100 over USB when physical.
    */
   async ensureStarted(
+    device: MobileDevice,
+    overrides?: { wdaProjectPath?: string; teamId?: string; port?: number },
+  ): Promise<{ ready: boolean; baseUrl: string; message: string }> {
+    const inflight = this.startingPromises.get(device.id);
+    if (inflight) return inflight;
+
+    const run = this.ensureStartedImpl(device, overrides).finally(() => {
+      this.startingPromises.delete(device.id);
+    });
+    this.startingPromises.set(device.id, run);
+    return run;
+  }
+
+  private async ensureStartedImpl(
     device: MobileDevice,
     overrides?: { wdaProjectPath?: string; teamId?: string; port?: number },
   ): Promise<{ ready: boolean; baseUrl: string; message: string }> {

@@ -682,13 +682,13 @@ export const ScreenPanel: React.FC<Props> = ({
 
   const handleBootstrapWda = async () => {
     setBootstrappingWda(true);
-    onNotify("Starting iOS WebDriverAgent (unlocks 30 FPS direct MJPEG video + direct touch)...");
+    onNotify("Starting iOS WebDriverAgent (unlocks 60 FPS direct MJPEG video + direct touch)...");
     try {
       const res = await bridge.callServerTool<{ success?: boolean; message?: string }>("app_action", {
         kind: "ios_wda_bootstrap",
         deviceId: device.id,
       });
-      onNotify(res.message ?? (res.success ? "WDA ready — upgrading to 30 FPS stream!" : "WDA start failed"));
+      onNotify(res.message ?? (res.success ? "WDA ready — upgrading to 60 FPS stream!" : "WDA start failed"));
       if (res.success) {
         setWdaActive(true);
       }
@@ -785,10 +785,10 @@ export const ScreenPanel: React.FC<Props> = ({
           <button
             className="mp-btn primary"
             disabled={bootstrappingWda}
-            title="Start managed WebDriverAgent for 30 FPS direct MJPEG live video + direct iOS touch control"
+            title="Start managed WebDriverAgent for 60 FPS direct MJPEG live video + direct iOS touch control"
             onClick={() => void handleBootstrapWda()}
           >
-            {bootstrappingWda ? "Starting WDA..." : "⚡ 30 FPS (WDA)"}
+            {bootstrappingWda ? "Starting WDA..." : "⚡ 60 FPS (WDA)"}
           </button>
         )}
 

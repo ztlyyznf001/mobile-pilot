@@ -588,7 +588,7 @@ export function registerWorkbenchApp(server: McpServer, ctx: WorkbenchContext): 
               deviceId: device.id,
               actor: "user",
               action: "wda",
-              label: res.ready ? "WDA 15 FPS active" : "WDA start failed",
+              label: res.ready ? "WDA 60 FPS active" : "WDA start failed",
             });
             return appJsonResult({ success: res.ready, ...res });
           }

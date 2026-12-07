@@ -1,8 +1,8 @@
 {
   "name": "mobile-pilot",
   "displayName": "Mobile Pilot",
-  "version": "0.6.0",
-  "description": "All-in-one iOS and Android real-device development, debugging, and Agent-first automated testing plugin: structured builds, live log ring-buffers, Set-of-Mark UI automation, YAML regression flows, crash symbolication, WebView CDP/WebInspector, read-only sandbox/SQLite inspection, device environment & network mocking, and an interactive side-pane workbench.",
+  "version": "0.7.0",
+  "description": "All-in-one iOS & Android real-device development, debugging, and Agent-first testing plugin: 30-60 FPS real-time live screen mirroring & direct touch control in the side pane, structured builds, live log ring-buffers, Set-of-Mark UI automation, YAML regression flows, crash symbolication, WebView CDP/WebInspector, read-only sandbox/SQLite inspection, and device environment & network mocking.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Tianli Zhao",

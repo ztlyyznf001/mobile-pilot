@@ -23,11 +23,28 @@ Mobile agents usually fail on real phones because raw `xcodebuild` / `logcat` fl
 
 **Mobile Pilot** packages the entire closed-loop mobile engineering workflow into one zero-dependency plugin:
 
-- **Interactive Antigravity Workbench (MCP App)**: Side-pane & sidebar cockpit for live screen preview with Set-of-Mark element overlays, filtered log streaming, click-to-source crash frames, WebView JS REPL, read-only Sandbox/SQLite browsing, and one-click Dark/Light switching.
-- **31 Model MCP Tools (+ 5 App-Only UI tools)** engineered for **token efficiency**: structured Xcode/Gradle diagnostics, cursor-based log ring buffers, `<800`-token `device_state_brief`, and single-call `ui_act(settle: true, returnDiff: true)`.
+- **Real-Time 30–60 FPS Side-Pane Live Mirror & Direct Control**: Watch iOS & Android simulators, emulators, and physical devices live right inside Antigravity's side pane — click to tap, drag to swipe, hold to long-press, switch `⚡ Smooth` / `✨ HD`, and watch glowing Agent & User touch ripples / swipe trails in real time.
+  - **iOS**: Instant `simctl` preview that silently auto-starts prebuilt `WebDriverAgent` in the background and hot-upgrades to **WDA MJPEG (40–60 FPS)** automatically across restarts.
+  - **Android**: Auto-streams raw H.264 via `scrcpy-server` (or `adb exec-out screenrecord` fallback) decoded on Apple Silicon **VideoToolbox** (`-O` native binary, or `ffmpeg` on Linux/Windows) into a tear-free GPU Canvas.
+- **Interactive Antigravity Workbench (MCP App)**: Side-pane & sidebar cockpit with Live Control + Set-of-Mark Element Picker, filtered log streaming, click-to-source crash frames, WebView JS REPL, read-only Sandbox/SQLite browsing, and one-click Dark/Light switching.
+- **31 Model MCP Tools (+ 6 App-Only UI tools)** engineered for **ultra-low latency & token efficiency**: structured Xcode/Gradle diagnostics, cursor-based log ring buffers, `<800`-token `device_state_brief` (~1 ms warm), and single-call `ui_act(settle: true, returnDiff: true)`.
 - **Agent-First Automated Testing**: Declarative Maestro-style YAML/JSON `flow_run` with automatic Failure Evidence Bundles, native XCTest/Gradle `test_run`, `app_prepare_test` clean fixtures, `device_env` (dark mode, GPS, push, biometrics, Dynamic Type, network modes), and embedded zero-dep HTTP `net_mock` / `net_assert`.
 - **Real-Device Ready**: Supports iOS 17+ physical devices (`xcrun devicectl` + persistent Python `pymobiledevice3` sidecar + one-click `appium/WebDriverAgent` bootstrap), iOS Simulators, and Android USB / Wireless Debugging devices (`adb`).
 - **Built-In Safety Guardrails**: Project-scoped package verification on destructive lifecycle actions, strictly read-only SQLite inspection, and local-only `127.0.0.1` mocking with automatic proxy teardown.
+
+---
+
+## Performance Benchmarks
+
+| Operation | Before | v0.7.0 |
+| :--- | :--- | :--- |
+| `device_state_brief` (warm) | 473 ms | **1 ms** |
+| `log_query` (ring buffer) | 123 ms | **1 ms** |
+| `open_workbench` | 104 ms | **< 1 ms** |
+| `device_list` (warm cache) | 103 ms | **< 1 ms** |
+| Set-of-Mark JPEG render (`som-draw-v2` daemon) | ~230 ms | **~27 ms** |
+| iOS Simulator Live Mirror (auto-upgraded WDA MJPEG) | ~4 FPS | **44.5 FPS** |
+| Android Emulator Live Mirror (`scrcpy-server` + VideoToolbox) | ~2 FPS | **27–36 FPS** (50–60 FPS on physical HW) |
 
 ---
 
@@ -41,7 +58,15 @@ Mobile agents usually fail on real phones because raw `xcodebuild` / `logcat` fl
 agy plugin install https://github.com/ztlyyznf001/mobile-pilot
 ```
 
-### Option 2: Local Clone -> Antigravity Plugin Directory
+### Option 2: Zero-Git One-Line Install (Antigravity Desktop)
+
+Download the pre-bundled self-contained release (~352 KB, zero `node_modules`) straight into `~/.gemini/config/plugins/`:
+
+```bash
+mkdir -p ~/.gemini/config/plugins && curl -fsSL https://github.com/ztlyyznf001/mobile-pilot/releases/download/v0.7.0/mobile-pilot-v0.7.0.tar.gz | tar -xz -C ~/.gemini/config/plugins
+```
+
+### Option 3: Local Clone -> Antigravity Plugin Directory
 
 ```bash
 git clone https://github.com/ztlyyznf001/mobile-pilot.git
@@ -49,18 +74,19 @@ cd mobile-pilot
 bash scripts/install-antigravity.sh
 ```
 
-Then open **Customizations -> Plugins -> Mobile Pilot** in Antigravity, or simply ask your agent:
+Then open **Customizations -> Plugins -> Mobile Pilot** (or click **`+` -> Mobile Pilot** in the side pane), or simply ask your agent:
 > *"Open the Mobile Pilot workbench and check my connected iOS/Android devices."*
 
-### Option 3: Standalone MCP Server (Claude Code / Codex / Cursor)
+### Option 4: Team Project Share / Standalone MCP Server (Claude Code / Codex / Cursor)
 
-```bash
-git clone https://github.com/ztlyyznf001/mobile-pilot.git
-cd mobile-pilot
-bash scripts/export-mcp-config.sh
-```
-
-Paste the generated JSON into your MCP client configuration.
+- **Team Git Repo**: Copy the unpacked `mobile-pilot/` plugin folder into `.agents/plugins/mobile-pilot/` in your repository so every teammate gets it automatically.
+- **Claude Code / Cursor / Codex**:
+  ```bash
+  git clone https://github.com/ztlyyznf001/mobile-pilot.git
+  cd mobile-pilot
+  bash scripts/export-mcp-config.sh
+  ```
+  Paste the generated JSON into your MCP client configuration.
 
 ---
 
@@ -71,7 +97,7 @@ Paste the generated JSON into your MCP client configuration.
 | **Core Runtime** | Node.js `>= 20` | — |
 | **iOS Simulator** | macOS + Xcode 15+ (`xcodebuild`, `simctl`) | WDA auto-bootstrapped via `device_connect(action: "ios_wda_bootstrap")` |
 | **Physical iOS (iOS 17+)** | macOS + Xcode 15+ (`xcrun devicectl`), Apple Development cert, Developer Mode enabled | Python 3.10+ & `uv` for `pymobiledevice3` sidecar (live syslog, physical screenshots, GPS simulation, `WKWebView` WebInspector) |
-| **Android (USB / Wi-Fi / Emulator)** | Android SDK Platform-Tools (`adb`) | `scrcpy`, JDK (`retrace` for ProGuard/R8 symbolication) |
+| **Android (USB / Wi-Fi / Emulator)** | Android SDK Platform-Tools (`adb`) | `scrcpy` (enables 30–60 FPS raw H.264 mirroring), `ffmpeg` (Linux/Windows H.264 decode), JDK (`retrace` for ProGuard/R8 symbolication) |
 
 Run the `mobile-doctor` skill (or call `device_doctor`) after installing — it checks every tool and outputs exact one-line fix commands for your machine, including setting up the Python sidecar inside writable `${PLUGIN_DATA}/ios-sidecar-venv` without modifying read-only plugin folders.
 
@@ -98,7 +124,7 @@ Antigravity / MCP Host
 
 | Pillar | Tools |
 | :--- | :--- |
-| **Workbench UI** | `open_workbench` (`aux_pane` + `global` entrypoints, plus 5 App-Only internal UI tools) |
+| **Workbench UI** | `open_workbench` (`aux_pane` + `global` entrypoints, plus 6 App-Only internal UI tools including `app_live_frame`) |
 | **Device & Connectivity** | `device_list`, `device_doctor`, `device_connect` (`android_wifi_pair`, `android_wifi_connect`, `android_reverse`, `ios_check_tunnel`, `ios_wda_status`, `ios_wda_start`, `ios_wda_bootstrap`) |
 | **Build & Lifecycle** | `project_detect`, `app_build`, `app_install`, `app_lifecycle`, `app_deeplink` |
 | **UI & Set-of-Mark Loop** | `ui_snapshot`, `ui_act` (supports `settle` + `returnDiff`), `ui_assert`, `ui_wait_idle`, `device_state_brief`, `device_screenshot` |

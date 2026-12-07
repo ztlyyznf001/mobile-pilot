@@ -20,7 +20,7 @@ export class WorkbenchBridge {
   };
 
   constructor(private readonly onInitialResult: (data: WorkbenchInitData) => void) {
-    this.app = new App({ name: "Mobile Pilot", version: "0.4.0" }, {});
+    this.app = new App({ name: "Mobile Pilot", version: "0.7.0" }, {});
 
     // Register handlers BEFORE connect() so no host notification is missed
     this.app.ontoolresult = (result) => {

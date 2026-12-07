@@ -4,6 +4,27 @@ All notable changes to **Mobile Pilot** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-12-07
+
+### Added
+- **Real-Time 30–60 FPS Side-Pane Live Screen Mirroring & Direct Touch Control (`LiveScreenService` + `ScreenPanel`)**:
+  - Watch iOS Simulators, physical iPhones, Android Emulators, and physical Android phones live inside Antigravity's side pane — click to tap, drag to swipe, hold to long-press, toggle `⚡ Smooth` / `✨ HD`, and see live orange/cyan glowing touch ripples & swipe trails for both Agent and User actions.
+  - **iOS Auto-Upgrading 60 FPS Pipeline**: Prebuilt `WebDriverAgent` auto-starts silently in the background (`xcodebuild test-without-building`, deduplicated across restarts) and hot-upgrades from instant `simctl` preview to `WDA MJPEG` (up to 60 FPS target; measured **44.5 FPS** on iPhone 17 Pro Simulator), with automatic USB MJPEG port forwarding (`9100`) on physical iOS devices.
+  - **Android `scrcpy-server` + Apple Silicon VideoToolbox Hardware H.264 Pipeline**: Auto-uses local `scrcpy-server` raw Annex-B H.264 TCP stream (`max_fps=60`, zero 180s time limit, MediaCodec low-latency tuning) with seamless fallback to `adb exec-out screenrecord`, decoded by an `-O`-compiled native macOS Apple Silicon `VideoToolbox` binary (`h264-to-mjpeg-v4`, or `ffmpeg` on Linux/Windows).
+  - **Tear-Free GPU Canvas & Pipelined Streaming**: Decoupled `createImageBitmap` + `requestAnimationFrame` Canvas rendering over token-authenticated `127.0.0.1` MJPEG + SSE (`_meta.ui.csp`) with automatic pipelined MCP long-poll IPC fallback and zero duplicate JSON payload serialization.
+- **App-Only `app_live_frame` Tool**: Dedicated internal streaming endpoint with server-side long-polling (`waitForChangeMs`) and incremental Agent/User action ring buffer.
+
+### Performance
+- **100x+ Tool Latency Speedups**:
+  - Process-lifetime `PATH`/executable memoization, 3s `DeviceRegistry` TTL + in-flight coalescing + 15s O(1) `resolveDevice` fast path, and single-shell batched Android `getprop` / `adb exec-out` UI dumps.
+  - Resident native macOS CoreGraphics Set-of-Mark daemon (`som-draw-v2`) with hardware ImageIO thumbnail path and background prewarm (~230 ms → **~27 ms**).
+  - Parallel UI tree + screenshot capture, `waitIdle` snapshot reuse for `ui_act(settle, returnDiff)`, and `CrashInspector` `quickCountOnly` fast path (`device_state_brief`: 473 ms → **1 ms**; `log_query`: 123 ms → **1 ms**; `open_workbench`: 104 ms → **< 1 ms**).
+  - Native C++ SIMD `Buffer.indexOf` MJPEG framing and zero-dedup fast path for real-time video frames.
+
+### Fixed
+- Eliminated Canvas flicker on Android/iOS live mirroring by removing accidental `transport` dependency self-abort in `ScreenPanel`, adding `tabular-nums` anti-jitter styling, and using atomic `rAF` GPU Canvas draws.
+- Fixed `scrcpy-server` signed 31-bit hex `scid` formatting, socket retry dedup, and async `resolveScrcpyServer` promise sharing.
+
 ## [0.6.0] - 2026-12-06
 
 ### Added

@@ -1,6 +1,6 @@
 {
   "name": "mobile-pilot",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "description": "All-in-one iOS & Android real-device debugging, development, and Agent-first automated testing MCP server & Antigravity plugin",
   "license": "MIT",
